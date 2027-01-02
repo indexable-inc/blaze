@@ -10,6 +10,7 @@ const paths = @import("paths.zig");
 const query = @import("../types/query.zig");
 const Error = query.Error;
 const Adt = query.Adt;
+const attrs = @import("../names/attrs.zig");
 const mem = std.mem;
 
 const feature_word = "feature";
@@ -130,25 +131,40 @@ pub fn adt(q: anytype, d: Def) Error!Adt {
             if (q.node(f).field.flags.is_unsafe) out.flags.unsafe_fields = true;
         }
     }
-    var rust_repr = false;
+    var hints: Hints = .{};
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;
         if (attr.is("fundamental")) out.flags.fundamental = true;
         if (attr.is("non_exhaustive")) out.flags.non_exhaustive = true;
         // Only the processor knows its size.
         if (attr.is("rustc_scalable_vector")) out.repr.scalable = true;
-        if (attr.is("repr")) try attr.representation(q, d, &out.repr, &rust_repr);
+        if (attr.is("repr")) try attr.representation(q, d, &out.repr, &hints);
     }
     const repr = out.repr;
     if (repr.pack != null and repr.alignment != null) return q.fail(d, "E0587");
     if (repr.transparent and
-        (repr.c or rust_repr or repr.int != null or repr.pack != null or repr.alignment != null or repr.simd))
+        (repr.c or hints.rust or repr.int != null or repr.pack != null or repr.alignment != null or repr.simd))
         return q.fail(d, "E0692");
-    if ((repr.c and repr.simd) or (rust_repr and (repr.c or repr.simd or repr.int != null))) return q.fail(d, "E0566");
+    // This is no lint, so nothing allows it.
+    if (hints.rust and (repr.c or repr.simd or repr.int != null)) return q.fail(d, "E0566");
+    if (hints.conflict(&out) and !@import("../names/lints.zig").mayMixLayouts(q, d)) return q.fail(d, "E0566");
     if (out.kind != .enum_ and repr.int != null) return q.fail(d, "E0517");
     if (out.kind != .struct_ and repr.simd) return q.fail(d, "E0517");
     return out;
 }
+
+/// What `Adt.Repr` does not say of the attributes that it comes from.
+const Hints = struct {
+    rust: bool = false,
+    several_ints: bool = false,
+
+    /// Whether the attributes ask for two layouts. Of two integers the last one counts, and an integer or `simd` counts
+    /// before `C`. For an enum that has more than unit variants, `C` and an integer are one layout.
+    fn conflict(hints: Hints, out: *const Adt) bool {
+        const repr = out.repr;
+        return hints.several_ints or (repr.c and (repr.simd or (repr.int != null and out.unitOnly())));
+    }
+};
 
 const Attribute = struct {
     name: ids.Symbol,
@@ -158,17 +174,13 @@ const Attribute = struct {
 
     fn get(q: anytype, d: Def, p: defs.Place) ?Attribute {
         const src = q.src(d, p);
-        const t = &src.tree;
-        if (t.tag(p.node) != .attr) return null;
-        const a = t.as(.attr, p.node);
-        const path = t.as(.path, a.path);
-        if (path.segments.len != 1 or path.global != .no) return null;
-        const token = t.token(t.list(path.segments)[0]);
+        const name = attrs.wordOf(&src.tree, &src.tokens, p.node) orelse return null;
+        const args = src.tree.as(.attr, p.node).args;
         return .{
-            .name = src.tokens.text.at(@backingInt(token)),
+            .name = name,
             .tokens = &src.tokens,
-            .at = @backingInt(a.args.start),
-            .end = @backingInt(a.args.end),
+            .at = @backingInt(args.start),
+            .end = @backingInt(args.end),
         };
     }
 
@@ -211,7 +223,7 @@ const Attribute = struct {
         return q.fail(d, "arguments of repr");
     }
 
-    fn representation(self: *Attribute, q: anytype, d: Def, repr: *Adt.Repr, rust_repr: *bool) Error!void {
+    fn representation(self: *Attribute, q: anytype, d: Def, repr: *Adt.Repr, hints: *Hints) Error!void {
         if (!self.eat(.l_paren)) return unread(q, d);
         while (!self.eat(.r_paren)) {
             const key = self.word(q) orelse return unread(q, d);
@@ -224,7 +236,7 @@ const Attribute = struct {
             } else if (mem.eql(u8, key, "C")) {
                 repr.c = true;
             } else if (mem.eql(u8, key, "Rust")) {
-                rust_repr.* = true;
+                hints.rust = true;
             } else if (mem.eql(u8, key, "transparent")) {
                 repr.transparent = true;
             } else if (mem.eql(u8, key, "simd")) {
@@ -235,7 +247,7 @@ const Attribute = struct {
                     .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => {},
                     .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => return unread(q, d),
                 }
-                if (repr.int != null) return q.fail(d, "E0566");
+                if (repr.int != null) hints.several_ints = true;
                 repr.int = prim;
             }
             if (!self.eat(.comma)) {
@@ -327,7 +339,7 @@ pub fn impl(q: anytype, d: Def) Error!query.Impl {
     return out;
 }
 
-pub fn hasAttribute(q: anytype, d: Def, name: @import("../names/attrs.zig").Asked) bool {
+pub fn hasAttribute(q: anytype, d: Def, name: attrs.Asked) bool {
     return q.asked(d).contains(name);
 }
 
@@ -411,7 +423,7 @@ pub fn constFeature(q: anytype, d: Def) ?[]const u8 {
 }
 
 /// The feature in `#[<name>(feature = "...")]`.
-pub fn feature(q: anytype, d: Def, comptime name: @import("../names/attrs.zig").Asked) ?[]const u8 {
+pub fn feature(q: anytype, d: Def, comptime name: attrs.Asked) ?[]const u8 {
     if (!hasAttribute(q, d, name)) return null;
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;

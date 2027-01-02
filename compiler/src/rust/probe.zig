@@ -11,6 +11,7 @@ const flow = @import("flow/mod.zig");
 const check = @import("check.zig");
 const data = @import("items/data.zig");
 const tree = @import("syntax/tree.zig");
+const Map = @import("map.zig").Map;
 const system_libraries = @import("../fast/system_libraries.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -18,6 +19,7 @@ const ArrayList = std.ArrayList;
 const ascii = std.ascii;
 const fmt = std.fmt;
 const heap = std.heap;
+const debug = std.debug;
 const release = @import("names/cfg.zig").release ++ "-nightly";
 const commit = "5f4effd579500175af844241eb179e756190f1e7";
 const date = "2026-11-13";
@@ -53,6 +55,9 @@ const Verdict = struct {
     a: A,
     crates: []const *const names.Crate,
     root: ids.Crate,
+    gated: Map(defs.Place, void) = .empty,
+    /// A closure query can report its owner's lowering failure again.
+    explained: Map(ids.Def, ids.Symbol) = .empty,
     gap: ?S = null,
     rejected: ?S = null,
 
@@ -73,8 +78,9 @@ const Verdict = struct {
 
     fn itemFaults(v: *Verdict, faults: anytype) !void {
         for (faults) |f| {
+            if (v.explained.get(f.def) == f.reason) continue;
             const reason = v.crates[f.def.crate].options.symbols.get(f.reason);
-            try v.note(coded(reason), reason, f.def, null, null);
+            try v.note(f.state == .wrong or coded(reason), reason, f.def, null, null);
         }
     }
 
@@ -327,7 +333,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     var session = try Session.init(mem, context.libraries);
     session.base = context.base;
     const id = std.math.cast(u32, context.libraries.len) orelse return error.TooManyProbeLibraries;
-    const root = try session.add(.{
+    const root = try session.addProbe(.{
         .symbols = session.symbols,
         .id = @fromBackingInt(id),
         .name = opts.name,
@@ -396,8 +402,14 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     var written: ArrayList(gates.Use) = .empty;
     try gates.uses(mem, root, &written);
     for (written.items) |use| {
-        const text = try fmt.allocPrint(mem, "{s} {s}", .{ if (use.feature) "E0658" else "unjudged", use.what });
-        try verdict.note(use.feature, text, top, use.place, null);
+        if (use.kind == .feature) try verdict.gated.put(mem, use.place, {});
+        const word = switch (use.kind) {
+            .feature => "E0658",
+            .refused => "invalid_attribute",
+            .unjudged => "unjudged",
+        };
+        const text = try fmt.allocPrint(mem, "{s} {s}", .{ word, use.what });
+        try verdict.note(use.kind != .unjudged, text, top, use.place, null);
     }
     const local = try a.create(ty.Types.Local);
     defer a.destroy(local);
@@ -424,6 +436,8 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         ) catch |err| switch (err) {
             error.OutOfMemory => return err,
             // The query recorded why. Every other error names a construct.
+            error.Reported => {},
+            error.InvalidLiteral => try verdict.note(true, "integer literal is too large", d, null, null),
             else => if (q.faults.items.len == faulted) try verdict.note(false, @errorName(err), d, null, null),
         };
     }
@@ -582,11 +596,26 @@ fn judge(
     const output = switch (kind) {
         .fn_, .assoc_fn => blk: {
             const sig = try q.signature(d);
+            if (sig.is_gen) {
+                const at = root.column(d, .place);
+                const token = root.ast(at.buffer).token(at.node);
+                const feature = try root.intern("gen_blocks");
+                if (!stability.allowed(root, at, token, feature)) {
+                    try unstable(verdict, root, d, at, token, feature);
+                    return;
+                }
+            }
             if (sig.suspends()) return error.GapAsyncProbe;
             const terms = types.items(types.get(sig.sig).sig.tys);
             break :blk terms[terms.len - 1].term();
         },
         .const_, .assoc_const, .static => try q.typeOf(d),
+        .anon_const => blk: {
+            const parent = q.parent(d);
+            const of_param = parent != null and q.kind(parent.?) == .param_const;
+            if (!check.hasBody(root, d, kind) and !of_param) return error.GapProbeDefinition;
+            break :blk try q.typeOf(d);
+        },
         .foreign_type => {
             const at = root.column(d, .place);
             const token = root.ast(at.buffer).token(at.node);
@@ -594,7 +623,7 @@ fn judge(
             if (stability.allowed(root, at, token, feature)) return error.GapProbeDefinition;
             return unstable(verdict, root, d, at, token, feature);
         },
-        .global_asm, .anon_const => return error.GapProbeDefinition,
+        .global_asm => return error.GapProbeDefinition,
         // The body around it holds its body: `checked`, `features` and `flow` below see both at once.
         .closure => return,
         // Its items are judged one by one.
@@ -621,7 +650,8 @@ fn judge(
         .macro,
         => return,
     };
-    if (!check.hasBody(root, d, kind)) {
+    const param_default = kind == .anon_const and q.parent(d) != null and q.kind(q.parent(d).?) == .param_const;
+    if (!check.hasBody(root, d, kind) and !param_default) {
         const parent = q.parent(d) orelse return error.MissingBody;
         // Anywhere else rustc wants a body.
         if (q.kind(parent) != .trait and q.kind(parent) != .foreign_mod) return error.MissingBody;
@@ -648,7 +678,14 @@ fn judge(
         .refused => |r| {
             try r.list(q);
             // `run` ends with every fault of the worker.
-            if (r.cause == null) return r.err;
+            if (r.cause != null) return;
+            if (r.err == error.RemovedExpression) {
+                try verdict.note(true, "invalid_attribute", d, null, null);
+            } else {
+                const origin = r.unsupported orelse return r.err;
+                if (!verdict.gated.contains(origin.place)) return r.err;
+            }
+            try verdict.explained.put(mem, d, try q.symbol(@errorName(r.err)));
             return;
         },
     };
@@ -794,7 +831,7 @@ test "rust.host a probe that writes machine code assembles it" {
             .read = Files.read,
             .libraries = session.crates.items,
         });
-        errdefer std.debug.print("{s} {s} {t} {s}\n", .{ case[0], case[1], answer, switch (answer) {
+        errdefer debug.print("{s} {s} {t} {s}\n", .{ case[0], case[1], answer, switch (answer) {
             inline else => |text| text,
         } });
         try t.expectEqual(case[3], std.meta.activeTag(answer));
@@ -873,6 +910,117 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
     try t.expectError(error.UndeclaredProbeOutput, run(a, &.{ "--out-dir", "/other" }, ctx));
     try t.expectError(error.UnsupportedProbeArgument, run(a, &.{"--version=other"}, ctx));
     try t.expectError(error.InvalidProbeEdition, run(a, &.{"--edition=2050"}, ctx));
+}
+
+const inline_source: Context = .{
+    .host = "host",
+    .target = "target",
+    .out_dir = "/out",
+    .read = struct {
+        fn read(_: A, source: S) !S {
+            return source;
+        }
+    }.read,
+};
+
+test "rust.host a compiler probe distinguishes a gated field default from another constant" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = [_]S{ "--crate-type=lib", "--edition=2021" };
+    const field = "pub struct S { pub a: u8 = 1 }";
+    const answer = try run(a, &(args ++ [_]S{field}), inline_source);
+    errdefer if (answer == .gap) debug.print("{s}\n", .{answer.gap});
+    try t.expect(answer == .rejected);
+    try t.expectStringStartsWith(answer.rejected, "E0658 default_field_values ");
+    const both = "pub struct S { pub a: [u8; 1] = [0] }";
+    const also = try run(a, &(args ++ [_]S{both}), inline_source);
+    errdefer if (also == .gap) debug.print("{s}\n", .{also.gap});
+    try t.expect(also == .rejected);
+    try t.expectStringStartsWith(also.rejected, "E0658 default_field_values ");
+    const other = field ++ "\npub struct T([u8; 1]);";
+    const also_other = try run(a, &(args ++ [_]S{other}), inline_source);
+    errdefer if (also_other == .gap) debug.print("{s}\n", .{also_other.gap});
+    try t.expect(also_other == .rejected);
+    try t.expectStringStartsWith(also_other.rejected, "E0658 default_field_values ");
+}
+
+test "rust.host a compiler probe distinguishes a gated generator from an async function" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = [_]S{ "--crate-type=lib", "--edition=2024" };
+    const generator = "pub gen fn g() -> u8 {}";
+    const answer = try run(a, &(args ++ [_]S{generator}), inline_source);
+    errdefer if (answer == .gap) debug.print("{s}\n", .{answer.gap});
+    try t.expect(answer == .rejected);
+    try t.expectStringStartsWith(answer.rejected, "E0658 gen_blocks ");
+    const both = generator ++ "\npub async fn later() {}";
+    const gap = try run(a, &(args ++ [_]S{both}), inline_source);
+    try t.expect(gap == .gap);
+    try t.expectStringStartsWith(gap.gap, "GapAsyncProbe in fn_ probe::later ");
+}
+
+test "rust.host a compiler probe judges integer defaults of const parameters" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const wide = "pub struct S<const N: usize = 0x1_0000_0000_0000_0000>;";
+    const huge = "pub struct S<const N: usize = 0x1_0000_0000_0000_0000_0000_0000_0000_0000>;";
+    for ([_]S{ wide, huge, "pub struct S<const N: u8 = 1u16>;" }) |source| {
+        const answer = try run(a, &.{ "--crate-type=lib", source }, inline_source);
+        errdefer if (answer == .gap) debug.print("{s}\n", .{answer.gap});
+        try t.expect(answer == .rejected);
+    }
+    const allowed = "#![allow(overflowing_literals)] ";
+    try t.expect(try run(a, &.{ "--crate-type=lib", allowed ++ wide }, inline_source) == .stdout);
+    try t.expect(try run(a, &.{ "--crate-type=lib", allowed ++ huge }, inline_source) == .rejected);
+    const other = wide ++ "\npub struct T([u8; 1]);";
+    const also = try run(a, &.{ "--crate-type=lib", other }, inline_source);
+    errdefer if (also == .gap) debug.print("{s}\n", .{also.gap});
+    try t.expect(also == .rejected);
+}
+
+test "rust.host a compiler probe without libraries rejects cfg on a required expression" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const variable = "pub fn f(a: u8) { let _ = #[cfg(any())] a; }";
+    const args = [_]S{ "--crate-type=lib", "--edition=2021", "--cap-lints=allow" };
+    for ([_]S{
+        "pub fn f() { let _ = #[cfg(any())] 1u8; }",
+        variable,
+        "pub fn f(mut a: u8) { #[cfg(any())] a = 1; }",
+    }) |source| {
+        const answer = try run(a, &(args ++ [_]S{source}), inline_source);
+        try t.expect(answer == .rejected);
+        try t.expectStringStartsWith(answer.rejected, "invalid_attribute ");
+    }
+    const moved = "pub fn f(a: u8) { #[cfg(any())] let _ = a; }";
+    try t.expect(try run(a, &(args ++ [_]S{moved}), inline_source) == .stdout);
+    const both = variable ++ "\npub async fn later() {}";
+    const answer = try run(a, &(args ++ [_]S{both}), inline_source);
+    try t.expect(answer == .gap);
+    try t.expectStringStartsWith(answer.gap, "GapAsyncProbe ");
+}
+
+test "rust.host a compiler probe ignores attributes of a removed macro statement" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = [_]S{ "--crate-type=lib", "--edition=2021" };
+    const source = "macro_rules! m { () => { #[cfg(any())] { 1 } } } pub fn f() { #[allow(unused)] m!() }";
+    const answer = try run(a, &(args ++ [_]S{source}), inline_source);
+    try t.expect(answer == .stdout);
+    const active = try std.mem.replaceOwned(u8, a, source, "any()", "all()");
+    const kept = try run(a, &(args ++ [_]S{active}), inline_source);
+    try t.expect(kept == .gap);
+    try t.expectStringStartsWith(kept.gap, "unjudged attribute of an expression ");
 }
 
 test "rust.host a compiler probe with a gap anywhere is never rejected" {
@@ -1021,7 +1169,7 @@ test "rust.host a compiler probe needs the feature of what it uses" {
             }
             if (!eql(path, "lib.rs")) return error.FileNotFound;
             return
-            \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, prelude_import, allow_internal_unstable, m)] #![no_core] #![stable(feature = "s", since = "1")]
+            \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, prelude_import, allow_internal_unstable, stmt_expr_attributes, yeet_expr, m)] #![no_core] #![stable(feature = "s", since = "1")]
             \\#[lang = "sized"] #[stable(feature = "s", since = "1")] pub trait Sized {}
             \\#[lang = "copy"] #[stable(feature = "s", since = "1")] pub trait Copy {} impl Copy for u8 {}
             \\#[stable(feature = "s", since = "1")] pub mod prelude { pub mod rust_2021 { pub use crate::{Sized, Copy}; } } #[prelude_import] use prelude::rust_2021::*;
@@ -1086,13 +1234,13 @@ test "rust.host a compiler probe needs the feature of what it uses" {
     }) |case| {
         for ([_]bool{ false, true }) |enabled| {
             Files.text = if (enabled) try std.mem.concat(a, u8, &.{ "#![feature(m, f, k)] ", case[0] }) else case[0];
-            errdefer std.debug.print("{s}\n", .{Files.text});
+            errdefer debug.print("{s}\n", .{Files.text});
             const result = try run(a, &.{ "--crate-type=lib", "--edition=2021", "-" }, ctx);
             const feature = if (enabled) null else case[1];
             switch (result) {
                 .stdout => try t.expectEqual(null, feature),
                 .gap => |text| {
-                    std.debug.print("{s}\n", .{text});
+                    debug.print("{s}\n", .{text});
                     return error.UnexpectedProbeGap;
                 },
                 .rejected => |text| try t.expectStringStartsWith(
@@ -1101,5 +1249,44 @@ test "rust.host a compiler probe needs the feature of what it uses" {
                 ),
             }
         }
+    }
+    // No feature allows this.
+    Files.text = "#![feature(stmt_expr_attributes)] pub fn f() { let _ = #[cfg(false)] 1; }";
+    switch (try run(a, &.{ "--crate-type=lib", "--edition=2021", "-" }, ctx)) {
+        .rejected => |text| try t.expectStringStartsWith(
+            text,
+            "invalid_attribute this expression is required. Move `#[cfg]` before the enclosing statement or block",
+        ),
+        .stdout, .gap => return error.NotRejected,
+    }
+    Files.text = "pub fn f(a: u8) { let _ = #[cfg(any())] a; }\npub async fn later() {}";
+    const both = try run(a, &.{ "--crate-type=lib", "--edition=2021", "--cap-lints=allow", "-" }, ctx);
+    try t.expect(both == .gap);
+    try t.expectStringStartsWith(both.gap, "GapAsyncProbe ");
+    const yeet = "pub fn f() { do yeet; }";
+    const args: []const S = &.{ "--crate-type=lib", "--edition=2021", "-" };
+    for ([_]struct { S, S }{
+        .{ yeet, "E0658 yeet_expr " },
+        .{ "pub enum Option<T> { None, Some(T) } pub fn f() -> Option<u8> { do yeet; }", "E0658 yeet_expr " },
+        .{ "pub fn f() { let _ = || #[cfg(any())] 1; }", "invalid_attribute " },
+        .{ "pub fn f() { let _ = || do yeet; }", "E0658 yeet_expr " },
+        .{ "pub fn f() { for await x in 0 {} }", "E0658 async_for_loop " },
+        .{ "pub fn f() { let _ = for<'a> |x: &'a u8| -> &'a u8 { x }; }", "E0658 closure_lifetime_binder " },
+    }) |case| {
+        Files.text = case[0];
+        const disabled = try run(a, args, ctx);
+        try t.expect(disabled == .rejected);
+        try t.expectStringStartsWith(disabled.rejected, case[1]);
+    }
+    for ([_]struct { S, S }{
+        .{ yeet ++ "\npub async fn later() {}", "GapAsyncProbe " },
+        .{ "#![feature(yeet_expr)] " ++ yeet, "YeetExpression " },
+        .{ "#![feature(yeet_expr)] #[coverage(off)] " ++ yeet, "YeetExpression " },
+        .{ "#![feature(yeet_expr)] pub fn a() { for await x in 0 {} } " ++ yeet, "YeetExpression " },
+    }) |case| {
+        Files.text = case[0];
+        const gap = try run(a, args, ctx);
+        try t.expect(gap == .gap);
+        try t.expectStringStartsWith(gap.gap, case[1]);
     }
 }

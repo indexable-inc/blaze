@@ -1,6 +1,7 @@
 //! Language features and unstable attributes that a crate writes (E0658). The blaze edition has them all on.
 //! A compiler probe must not accept what the pinned compiler refuses, so an
 //! attribute or ABI that no table lists is unknown and never accepted. `Crate.gate` judges the predicates of a `cfg`.
+//! It also refuses, in every edition, a `cfg` that would remove an expression where one has to stand.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
@@ -8,7 +9,10 @@ const Token = @import("../syntax/tokens.zig").Tag;
 const defs = @import("defs.zig");
 const tt = @import("tt.zig");
 const stability = @import("stability.zig");
-const Crate = @import("crate.zig").Crate;
+const names = @import("crate.zig");
+const wordAt = @import("attrs.zig").wordAt;
+const known = @import("../symbols.zig").known;
+const Crate = names.Crate;
 const Str = []const u8;
 const ArrayList = std.ArrayList;
 const StaticStringMap = std.StaticStringMap;
@@ -21,8 +25,18 @@ const doc = "doc";
 const rustdoc_internals = "rustdoc_internals";
 const receiver_type = "receiver type";
 
-/// `feature` names the missing feature. Without one, `what` is not judged here.
-pub const Use = struct { place: defs.Place, what: Str, feature: bool };
+pub const Use = struct {
+    place: defs.Place,
+    what: Str,
+    kind: enum {
+        /// `what` names the missing feature.
+        feature,
+        /// rustc refuses it with every feature.
+        refused,
+        /// Nothing here knows what rustc says of it. Only a probe asks.
+        unjudged,
+    },
+};
 
 const Gate = struct { Str, Str };
 
@@ -173,12 +187,14 @@ const Walk = struct {
     }
 
     fn needs(w: Walk, token: tree.Token, feature: Str) !void {
-        if (!try w.enabled(token, feature)) try w.out.append(w.a, .{ .place = w.at, .what = feature, .feature = true });
+        if (!try w.enabled(token, feature)) {
+            try w.out.append(w.a, .{ .place = w.at, .what = feature, .kind = .feature });
+        }
     }
 
     fn unknown(w: Walk, what: Str) !void {
         if (!w.probing) return;
-        try w.out.append(w.a, .{ .place = w.at, .what = what, .feature = false });
+        try w.out.append(w.a, .{ .place = w.at, .what = what, .kind = .unjudged });
     }
 
     fn word(w: Walk, token: tree.Token) Str {
@@ -192,12 +208,9 @@ const Walk = struct {
     }
 
     fn attribute(w: Walk, node: @FieldType(tree.Node, "attr")) !void {
-        const t = w.c.ast(w.at.buffer);
-        const path = t.list(t.as(.path, node.path).segments);
         // A path names a tool or a macro, which resolution judges.
-        if (path.len != 1) return;
-        const token = t.token(path[0]);
-        const name = w.word(token);
+        const name = w.c.text(wordAt(w.c, w.at) orelse return);
+        const token = w.c.ast(w.at.buffer).token(node.path);
         if (attributes.get(name)) |feature| return w.needs(token, feature);
         if (mem.startsWith(u8, name, "rustc_")) return w.needs(token, "rustc_attrs");
         if (!stable_attributes.has(name)) return w.unknown("attribute");
@@ -231,9 +244,7 @@ const Walk = struct {
             else => return,
         }
         for (t.list(attrs)) |n| {
-            if (t.tag(n) != .attr) continue;
-            const path = t.list(t.as(.path, t.as(.attr, n).path).segments);
-            if (path.len == 1 and mem.eql(u8, w.word(t.token(path[0])), "track_caller")) {
+            if (wordAt(w.c, .{ .buffer = w.at.buffer, .node = n }) == known("track_caller")) {
                 try w.needs(t.token(n), "closure_track_caller");
             }
         }
@@ -358,10 +369,8 @@ const Walk = struct {
                 for (t.list(x.items)) |n| if (t.tag(n) == .item_type) try w.needs(t.token(n), "extern_types");
             },
             .item_union => |x| for (t.list(x.attrs)) |n| {
-                if (t.tag(n) != .attr) continue;
+                if (wordAt(w.c, .{ .buffer = w.at.buffer, .node = n }) != known("repr")) continue;
                 const attr = t.as(.attr, n);
-                const path = t.list(t.as(.path, attr.path).segments);
-                if (path.len != 1 or !mem.eql(u8, w.word(t.token(path[0])), "repr")) continue;
                 const v = w.c.view(w.at.buffer);
                 for (@backingInt(attr.args.start)..@backingInt(attr.args.end)) |i| {
                     if (tt.ident(v.tokens.tags[i]) and mem.eql(u8, v.word(@intCast(i)), "transparent")) {
@@ -413,8 +422,19 @@ const Walk = struct {
                 if (w.probing) try w.tail(x);
             },
             .expr_attrs => |x| {
+                const stands = try w.free.find(w.a, w.c, w.at);
+                const removed = w.c.inactive.contains(w.at);
+                if (stands != .element and (removed or w.c.conditional_exprs.contains(w.at))) {
+                    try w.out.append(w.a, .{
+                        .place = w.at,
+                        .what = "this expression is required. Move `#[cfg]` before the enclosing statement or block",
+                        .kind = .refused,
+                    });
+                    return;
+                }
+                if (removed) return;
                 try w.tracked(x.attrs, x.value);
-                if (!try w.free.has(w.a, w.c, w.at)) try w.needs(token, "stmt_expr_attributes");
+                if (stands == null) try w.needs(token, "stmt_expr_attributes");
             },
             else => {},
         }
@@ -425,8 +445,7 @@ const Walk = struct {
         if (x.semi == .no) {
             for (t.list(x.attrs)) |n| {
                 if (t.tag(n) != .attr) continue;
-                const path = t.list(t.as(.path, t.as(.attr, n).path).segments);
-                if (!mem.eql(u8, w.word(t.token(path[path.len - 1])), cfg_word)) {
+                if (wordAt(w.c, .{ .buffer = w.at.buffer, .node = n }) != known(cfg_word)) {
                     return w.unknown("attribute of an expression");
                 }
             }
@@ -438,7 +457,7 @@ const Walk = struct {
     }
 };
 
-/// Refuses what the crate writes without its feature.
+/// Refuses what the crate writes without its feature, and what no feature allows.
 pub fn check(a: Allocator, c: *Crate) !void {
     return checkFrom(a, c, .{});
 }
@@ -449,8 +468,12 @@ pub fn checkFrom(a: Allocator, c: *Crate, from: From) !void {
     try scan(a, c, &out, false, from);
     for (out.items) |use| {
         const token = c.ast(use.place.buffer).token(use.place.node);
-        if (c.view(use.place.buffer).tokens.editionAt(@backingInt(token)).isBlaze()) continue;
-        try c.fault(use.place, .feature_gate, use.what);
+        switch (use.kind) {
+            .feature => if (!c.view(use.place.buffer).tokens.editionAt(@backingInt(token)).isBlaze())
+                try c.fault(use.place, .feature_gate, use.what),
+            .refused => try c.fault(use.place, .invalid_attribute, use.what),
+            .unjudged => unreachable,
+        }
     }
 }
 
@@ -506,7 +529,24 @@ fn scan(a: Allocator, c: *const Crate, out: *ArrayList(Use), probing: bool, from
         var dead = try std.DynamicBitSetUnmanaged.initEmpty(a, t.len());
         for (0..t.len()) |i| {
             const at: defs.Place = .{ .buffer = buffer, .node = @fromBackingInt(@as(u32, @intCast(i))) };
-            if (!c.active(at)) try bury(a, t, at.node, &dead);
+            // Only a statement or list element disappears with its expansion. An invisible
+            // delimiter around a required expression must leave its cfg refusal visible.
+            if (!c.inactive.contains(at)) {
+                const tag = t.tag(at.node);
+                if (tag != .stmt_expr and tag != .expr_attrs) continue;
+                if (!c.active(at) and (tag == .stmt_expr or try free.find(a, c, at) == .element)) {
+                    try bury(a, t, at.node, &dead);
+                    if (tag == .expr_attrs) try buryExpanded(a, c, buffer, t, at.node, &dead);
+                }
+                continue;
+            }
+            // What `judge` says of a removed expression is about its place, so only what is in it is gone.
+            if (t.tag(at.node) == .expr_attrs) {
+                const x = t.as(.expr_attrs, at.node);
+                try bury(a, t, x.value, &dead);
+                for (t.list(x.attrs)) |n| try bury(a, t, n, &dead);
+                try buryExpanded(a, c, buffer, t, at.node, &dead);
+            } else try bury(a, t, at.node, &dead);
         }
         var kept = before;
         for (out.items[before..]) |use| {
@@ -538,68 +578,102 @@ fn scan(a: Allocator, c: *const Crate, out: *ArrayList(Use), probing: bool, from
 /// the dot of a method call.
 const Free = struct {
     /// Those of a buffer that was asked about.
-    buffers: std.AutoHashMapUnmanaged(ids.Buffer, std.AutoHashMapUnmanaged(tree.Index, void)) = .empty,
+    buffers: std.AutoHashMapUnmanaged(ids.Buffer, Positions) = .empty,
+    const Positions = std.AutoHashMapUnmanaged(tree.Index, Stands);
 
-    fn has(f: *Free, a: Allocator, c: *const Crate, from: defs.Place) !bool {
+    /// `#[cfg]` can remove an element or a statement, but not a receiver.
+    const Stands = enum { element, receiver, expansion };
+
+    /// Null if the attribute needs `stmt_expr_attributes` at this position.
+    fn find(f: *Free, a: Allocator, c: *const Crate, from: defs.Place) !?Stands {
         var at = from;
+        // Each expansion leads back to the older buffer of its call.
         while (true) {
             const t = c.ast(at.buffer);
-            if (t.tag(at.node) == .stmt_macro) return true;
+            if (t.tag(at.node) == .stmt_macro) return .element;
             const slot = try f.buffers.getOrPut(a, at.buffer);
             if (!slot.found_existing) {
                 slot.value_ptr.* = .empty;
-                try collect(a, c.ast(at.buffer), c.view(at.buffer).tokens.tags, slot.value_ptr);
+                try collect(a, c, at.buffer, slot.value_ptr);
             }
-            if (slot.value_ptr.contains(at.node)) return true;
-            // What a macro makes stands where its call does.
-            const call = switch (c.sources()[@backingInt(at.buffer)].from) {
-                .file => return false,
-                .call => |call| call,
-            };
-            const made = c.output(call) orelse return false;
-            if (made.buffer != at.buffer or bare(t, c.view(at.buffer).tokens.tags, made.node) != at.node) return false;
-            at = call;
+            const stands = slot.value_ptr.get(at.node) orelse return null;
+            if (stands != .expansion) return stands;
+            at = c.sources()[@backingInt(at.buffer)].from.call;
         }
     }
 
-    fn collect(
-        a: Allocator,
-        t: *const tree.Tree,
-        tags: []const Token,
-        out: *std.AutoHashMapUnmanaged(tree.Index, void),
-    ) !void {
+    fn collect(a: Allocator, c: *const Crate, buffer: ids.Buffer, out: *Positions) !void {
+        const t = c.ast(buffer);
+        const tags = c.view(buffer).tokens.tags;
         for (0..t.len()) |i| {
             const list: []const tree.Index = switch (t.get(@fromBackingInt(@as(u32, @intCast(i))))) {
                 .expr_call => |x| t.list(x.args),
                 .expr_method => |x| method: {
-                    try out.put(a, bare(t, tags, x.receiver), {});
+                    try mark(a, t, tags, out, x.receiver, .receiver);
                     break :method t.list(x.args);
                 },
                 inline .expr_tuple, .expr_array => |x| t.list(x.elems),
                 .stmt_expr => |x| {
-                    try out.put(a, bare(t, tags, x.value), {});
+                    try mark(a, t, tags, out, x.value, .element);
                     continue;
                 },
                 else => continue,
             };
-            for (list) |n| {
-                const value = bare(t, tags, n);
-                if (t.tag(value) == .expr_attrs or t.tag(value) == .expr_macro or t.tag(value) == .expr_text) {
-                    try out.put(a, value, {});
-                }
+            for (list) |n| try mark(a, t, tags, out, n, .element);
+        }
+        const from = c.sources()[@backingInt(buffer)].from;
+        if (from != .call) return;
+        const made = c.output(from.call) orelse return;
+        if (made.buffer == buffer) try mark(a, t, tags, out, made.node, .expansion);
+    }
+
+    // Attributes and invisible macro delimiters preserve the position. Written parentheses do not.
+    fn mark(
+        a: Allocator,
+        t: *const tree.Tree,
+        tags: []const Token,
+        out: *Positions,
+        n: tree.Index,
+        stands: Stands,
+    ) !void {
+        var value = t.bare(tags, n);
+        while (value != .none) {
+            switch (t.tag(value)) {
+                .expr_attrs => {
+                    try out.put(a, value, stands);
+                    value = t.bare(tags, t.as(.expr_attrs, value).value);
+                },
+                .expr_macro, .expr_text => return out.put(a, value, stands),
+                else => return,
             }
         }
     }
-
-    /// What a macro was given is in parentheses that nobody wrote.
-    fn bare(t: *const tree.Tree, tags: []const Token, from: tree.Index) tree.Index {
-        var n = from;
-        while (n != .none and t.tag(n) == .expr_paren and tags[@backingInt(t.token(n))] == .open_none) {
-            n = t.as(.expr_paren, n).value;
-        }
-        return n;
-    }
 };
+
+/// `cfg_attr` writes its result after the parsed tree, so burying the written attribute misses it.
+fn buryExpanded(
+    a: Allocator,
+    c: *const Crate,
+    buffer: ids.Buffer,
+    t: *const tree.Tree,
+    node: tree.Index,
+    dead: *std.DynamicBitSetUnmanaged,
+) !void {
+    const x = t.as(.expr_attrs, node);
+    for (t.list(x.attrs)) |n| {
+        if (t.tag(n) != .attr) continue;
+        if (wordAt(c, .{ .buffer = buffer, .node = n }) != known("cfg_attr")) continue;
+        const attr = t.as(.attr, n);
+        const start = @backingInt(attr.args.start);
+        const end = @backingInt(attr.args.end);
+        var i = t.kept.tags.len;
+        while (i < t.len()) : (i += 1) {
+            const grown: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
+            const tok = @backingInt(t.token(grown));
+            if (tok >= start and tok < end) try bury(a, t, grown, dead);
+        }
+    }
+}
 
 fn bury(a: Allocator, t: *const tree.Tree, from: tree.Index, dead: *std.DynamicBitSetUnmanaged) !void {
     var stack: ArrayList(tree.Index) = .empty;
@@ -613,6 +687,72 @@ fn bury(a: Allocator, t: *const tree.Tree, from: tree.Index, dead: *std.DynamicB
                 if (@TypeOf(field) == tree.Index) try stack.append(a, field);
                 if (@TypeOf(field) == tree.List) try stack.appendSlice(a, t.list(field));
             },
+        }
+    }
+}
+
+test "rust.names cfg removes elements and statements, and no other expression" {
+    const fixture = struct {
+        fn read(_: Allocator, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    const t = std.testing;
+    // The last column counts errors in Blaze after changing each false condition to true.
+    for ([_]struct { Str, usize, usize }{
+        .{ "let _=(#[cfg(false)] 1,2); #[cfg(false)] 1; #[cfg(false)] 1", 0, 0 },
+        // Nobody asks for the features of what is removed.
+        .{
+            "let _=[#[cfg(false)] #[coverage(off)] 1,2]; g2(#[cfg(false)] #[coverage(off)] 1); m!(#[cfg(false)] #[coverage(off)] 1)",
+            0,
+            0,
+        },
+        .{ "let _=[m!(#[cfg(false)] 1)]; let _=v![#[cfg(false)] 1]; m!(#[cfg(false)] 1)", 0, 0 },
+        .{ "macro_rules! n { () => { #[cfg(all())] m!(#[cfg(false)] 1) } } let _=[n!()];", 0, 0 },
+        .{ "let _=[#[cfg(all())] m!(#[cfg(any())] { Gone::B })];", 0, 0 },
+        .{ "let _=[#[coverage(off)] m!(#[cfg(any())] 1),2];", 0, 0 },
+        .{ "let _=[#[cfg_attr(all(), coverage(off))] m!(#[cfg(any())] 1),2];", 0, 0 },
+        .{ "let _=[#[cfg_attr(all(), cfg_attr(all(), coverage(off)))] m!(#[cfg(any())] 1),2];", 0, 0 },
+        .{ "let _=#[allow(unused)] m!(#[cfg(false)] 1);", 1, 1 },
+        .{ "g2(#[cfg(all())] m!(#[cfg(false)] 1)); let _=(#[cfg(all())] m!(#[cfg(false)] 1),);", 0, 0 },
+        .{ "let _=[(#[allow(unused)] m!(#[cfg(false)] 1))];", 1, 1 },
+        .{ "#[cfg(false)] {let _=(#[cfg(false)] 1);}", 0, 1 },
+        .{ "let mut a=1; #[cfg(false)] a=2;", 1, 1 },
+        .{ "let mut a=1; #[cfg(false)] a+=1; #[cfg(false)] a+1;", 2, 2 },
+        .{ "let _=#[cfg(false)] 1; let _=(#[cfg(false)] 1); let _=||#[cfg(false)] 1;", 3, 3 },
+        .{ "let _=m!(#[cfg(false)] 1u8); let _=m!(#[cfg(false)] 1u8).count_ones();", 2, 2 },
+        .{ "match 1{_=>#[cfg(false)] 1}; if #[cfg(false)] true {}", 2, 2 },
+        .{ "#[cfg(all())] 1+2", 1, 1 },
+        .{ "#[cfg_attr(all(), cfg(all()))] 1+2", 1, 1 },
+        .{ "#[cfg_attr(all(), cfg_attr(all(), cfg(all())))] 1+2", 1, 1 },
+        .{ "#[cfg_attr(any(), cfg(all()))] 1+2", 0, 0 },
+        .{ "let _=(#[cfg_attr(all(), cfg(all()))] 1,2);", 0, 0 },
+    }) |case| {
+        for ([_]struct { ids.Edition, bool }{ .{ .rust2021, false }, .{ .blaze, false }, .{ .blaze, true } }) |run| {
+            const edition, const holds = run;
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            errdefer std.debug.print("{t} {} {s}\n", .{ edition, holds, case[0] });
+            const body = if (holds) try mem.replaceOwned(u8, a, case[0], "false", "true") else case[0];
+            const syms = try a.create(tt.Symbols);
+            try syms.init(a);
+            const text = try std.fmt.allocPrint(
+                a,
+                "#![feature(stmt_expr_attributes)] macro_rules! m{{($e:expr)=>{{$e}}}} macro_rules! v{{($($e:expr),*)=>{{[$($e),*]}}}} fn g2(){{}} fn g(){{{s}}}",
+                .{body},
+            );
+            var c = try names.build(a, .{
+                .symbols = syms,
+                .id = @fromBackingInt(0),
+                .name = "sample",
+                .file = text,
+                .read = fixture.read,
+                .edition = edition,
+            });
+            try check(a, &c);
+            for (c.faults()) |f| try t.expectEqual(defs.Code.invalid_attribute, f.code);
+            try t.expectEqual(if (holds) case[2] else case[1], c.faults().len);
         }
     }
 }

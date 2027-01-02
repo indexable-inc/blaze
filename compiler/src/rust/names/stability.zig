@@ -238,10 +238,8 @@ fn allows(c: *const Crate, macro: Def, feature: ids.Symbol) bool {
 pub fn attribute(c: *const Crate, d: Def, name: []const u8) ?defs.Place {
     const h = c.home(d);
     for (c.attrs(d)) |p| {
-        const t = h.ast(p.buffer);
-        if (t.tag(p.node) != .attr) continue;
-        const path = t.list(t.as(.path, t.as(.attr, p.node).path).segments);
-        if (path.len == 1 and std.mem.eql(u8, h.text(h.symbol(p, t.token(path[0]))), name)) return p;
+        const word = @import("attrs.zig").wordAt(h, p) orelse continue;
+        if (std.mem.eql(u8, h.text(word), name)) return p;
     }
     return null;
 }

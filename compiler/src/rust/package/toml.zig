@@ -17,14 +17,32 @@ pub const Field = struct {
 pub const Table = struct {
     path: []const S,
     fields: []const Field = &.{},
+    multiple: bool = false,
 
     pub fn is(t: Table, key: S) bool {
         return t.path.len == 1 and eq(t.path[0], key);
     }
 
+    /// The rest of its path after `header`, or null if it does not begin with that.
+    pub fn below(t: Table, header: []const S) ?[]const S {
+        if (t.path.len < header.len) return null;
+        for (header, t.path[0..header.len]) |x, y| if (!eq(x, y)) return null;
+        return t.path[header.len..];
+    }
+
     pub fn field(t: Table, key: S) ?Field {
         for (t.fields) |f| if (eq(f.key, key)) return f;
         return null;
+    }
+
+    pub fn unique(t: Table, key: S) error{DuplicateField}!?Field {
+        var found: ?Field = null;
+        for (t.fields) |f| {
+            if (!eq(f.key, key)) continue;
+            if (found != null) return error.DuplicateField;
+            found = f;
+        }
+        return found;
     }
 
     pub fn get(t: Table, key: S) ?S {
@@ -44,6 +62,7 @@ fn eq(x: S, y: S) bool {
 const Builder = struct {
     path: []const S,
     fields: ArrayList(Field) = .empty,
+    multiple: bool,
 };
 const Parser = struct {
     a: A,
@@ -56,7 +75,7 @@ const Parser = struct {
         const entry = try p.names.getOrPut(p.a, encoded);
         if (entry.found_existing and !multiple) return entry.value_ptr.*;
         entry.value_ptr.* = p.rows.items.len;
-        try p.rows.append(p.a, .{ .path = try p.a.dupe(S, path) });
+        try p.rows.append(p.a, .{ .path = try p.a.dupe(S, path), .multiple = multiple });
         return entry.value_ptr.*;
     }
 
@@ -234,7 +253,7 @@ pub fn parseWithSpans(a: A, src: S, spans: ?*ArrayList(Span)) ![]const Table {
         }
     }
     const out = try a.alloc(Table, p.rows.items.len);
-    for (out, p.rows.items) |*t, row| t.* = .{ .path = row.path, .fields = row.fields.items };
+    for (out, p.rows.items) |*t, row| t.* = .{ .path = row.path, .fields = row.fields.items, .multiple = row.multiple };
     return out;
 }
 

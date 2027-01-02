@@ -328,13 +328,10 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const adt = try c.q.adt(c.owner);
             if (adt.kind == .enum_ and adt.repr.int == null) {
                 // Declared values are read from a tag, and without a named type for it there may be none.
-                var valued = false;
-                var plain = true;
-                for (adt.variants) |variant| {
-                    valued = valued or variant.discriminant == .explicit;
-                    plain = plain and variant.shape == .unit;
-                }
-                if (valued and !plain) return c.q.fail(c.owner, "E0732");
+                const valued = for (adt.variants) |variant| {
+                    if (variant.discriminant == .explicit) break true;
+                } else false;
+                if (valued and !adt.unitOnly()) return c.q.fail(c.owner, "E0732");
             }
             for (adt.variants) |variant| {
                 for (variant.fields, 0..) |f, i| {

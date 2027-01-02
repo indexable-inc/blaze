@@ -116,9 +116,7 @@ pub fn evaluate(solver: anytype, goal: Term) anyerror!?Result {
         .blaze_unit_enum => {
             const enumeration = try @import("../members.zig").enumerable(solver.ts, solver.q, self_type) orelse
                 return if (self_kind == .infer) maybe else null;
-            if (!enumeration) return check(false, goal);
-            for ((try solver.q.adt(self_kind.adt.def)).variants) |v| if (v.shape != .unit) return check(false, goal);
-            return yes;
+            return check(enumeration and (try solver.q.adt(self_kind.adt.def)).unitOnly(), goal);
         },
         .blaze_variant => {
             if (args.len != 2 or args[1].sort != .ty) return error.InvalidTraitArguments;

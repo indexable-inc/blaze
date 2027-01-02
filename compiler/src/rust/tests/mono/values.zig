@@ -103,6 +103,10 @@ test "rust.mono every constant and static has a value, used or not" {
         .{ &.{80}, "enum E { A = 1 / 0 }" },
         .{ &.{81}, "enum E { A = 1, B = 0, C }" },
         .{ &.{370}, "#[repr(u8)] enum E { A = 255, B }" },
+        // Of two integers the last one counts, and an integer counts before `C`.
+        .{ &.{370}, "#[allow(conflicting_repr_hints)] #[repr(u16, u8)] enum E { A = 255, B }" },
+        .{ &.{370}, "#[allow(conflicting_repr_hints)] #[repr(u8, C)] enum E { A = 255, B }" },
+        .{ &.{}, "#[allow(conflicting_repr_hints)] #[repr(u8, u16)] enum E { A = 255, B }" },
         .{ &.{391}, "enum E { A = E::A as isize }" },
         .{ &.{80}, "struct S([u8; 1 / 0]);" },
         .{ &.{80}, "fn f() { let x = [0u8; 1 / 0]; }" },

@@ -817,6 +817,10 @@ pub fn Database(comptime Names: type) type {
                 return q.fact(d, .shell).attrs(d);
             }
 
+            pub fn lintRulings(q: *Q, d: Def) Names.LintRulings {
+                return q.fact(d, .shell).lintRulings(d);
+            }
+
             pub fn asked(q: *Q, d: Def) @import("../names/attrs.zig").AskedSet {
                 return q.fact(d, .shell).askedOf(d);
             }

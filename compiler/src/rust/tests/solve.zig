@@ -3,6 +3,7 @@ const rust = @import("../mod.zig");
 const ty = @import("../types/ty.zig");
 const typed = @import("../body/typed.zig");
 const Edition = @import("../ids.zig").Edition;
+const model = @import("../package/model.zig");
 const ArrayList = std.ArrayList;
 const debug = std.debug;
 const heap = std.heap;
@@ -206,6 +207,11 @@ pub fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .dep = dep }, source));
 }
 
+/// What a package is told where its lints are `lints`.
+pub fn itemsUnder(lints: model.Lints, source: []const u8) !?[]const u8 {
+    return told(run(.coherence, .{ .lints = lints }, source));
+}
+
 const In = struct {
     sampled_bound: bool = false,
     trait_failure: ?[]const u8 = null,
@@ -219,6 +225,7 @@ const In = struct {
     library: bool = false,
     program: bool = false,
     implied_by: ?[]const u8 = null,
+    lints: model.Lints = .unsaid,
 };
 
 pub fn withStd(comptime macros: []const u8, source: []const u8) !?typed.Code {
@@ -288,6 +295,7 @@ else
         .file = "ui.rs",
         .read = Input.read,
         .edition = in.edition,
+        .lints = in.lints,
         .program = in.program,
         .deps = if (in.library) &.{} else &.{.{ .name = "dep", .crate = &lib }},
         .libraries = if (in.library) &.{&lib} else &.{},

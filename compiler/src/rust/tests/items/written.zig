@@ -249,6 +249,44 @@ test "rust.items a declared value beside a variant with fields needs a named tag
     }) |case| try expectItems(.rust2024, lang ++ case[0], case[1]);
 }
 
+// Every row but the one of our own language was run through the pinned rustc.
+test "rust.items two layouts for one type are a lint" {
+    const allow = "#[allow(conflicting_repr_hints)] ";
+    const two = "#[repr(u8,u16)] enum E{A,B}";
+    inline for (.{
+        .{ two, "E0566" },
+        .{ "#[repr(u8,u8)] enum E{A,B}", "E0566" },
+        .{ "#[repr(C)] #[repr(u8)] #[repr(u16)] enum E{A(u8),B}", "E0566" },
+        .{ "#[repr(C,u8)] enum E{A,B}", "E0566" },
+        .{ "#[repr(C,u8)] enum E{A(u8),B}", null },
+        .{ "#[repr(C,u8)] enum E{A(),B}", null },
+        .{ "#[repr(C,u8)] enum E{A{},B}", null },
+        .{ "#[repr(C,C)] enum E{A,B}", null },
+        .{ "#![feature(repr_simd)] #[repr(C,simd)] struct S([u8;4]);", "E0566" },
+        .{ "#![feature(repr_simd)] " ++ allow ++ "#[repr(C,simd)] struct S([u8;4]);", null },
+        .{ allow ++ two, null },
+        .{ allow ++ "#[repr(C,u8)] enum E{A,B}", null },
+        .{ "#![allow(conflicting_repr_hints)] " ++ two, null },
+        .{ "#![allow(future_incompatible)] " ++ two, null },
+        .{ "#[allow(unused)] " ++ two, "E0566" },
+        .{ "#![deny(conflicting_repr_hints)] " ++ allow ++ two, null },
+        .{ "#![allow(conflicting_repr_hints)] #[deny(conflicting_repr_hints)] " ++ two, "E0566" },
+        .{ allow ++ "mod m{" ++ two ++ "}", null },
+        // These are no lint.
+        .{ allow ++ "#[repr(Rust,u8)] enum E{A,B}", "E0566" },
+        .{ allow ++ "#[repr(Rust,C)] struct S(u8);", "E0566" },
+        .{ allow ++ "#[repr(transparent,C)] struct S(u8);", "E0692" },
+    }) |case| try expectItems(.rust2024, case[0] ++ lang, case[1]);
+    // Our language has no level for what is wrong.
+    try expectItems(.blaze2027, allow ++ "#[repr(u8,u16)] type E{A|B}" ++ lang, "E0566");
+    // No lint speaks of a package that somebody else maintains.
+    try expectVerdict(try source.itemsUnder(.capped, two ++ lang), null);
+    // What the macro of another crate writes is not left out.
+    const dep = "#[lang=\"sized\"] pub trait Sized{} #[macro_export] macro_rules! two{()=>{" ++ two ++ "}}";
+    try expectVerdict(try source.itemsFrom(dep, "dep::two!();"), "E0566");
+    try expectVerdict(try source.itemsFrom(dep, "#![allow(conflicting_repr_hints)] dep::two!();"), null);
+}
+
 // Every row was run through the pinned rustc.
 test "rust.items only a parameter and `Self` have items by name, and every supertrait counts" {
     const defs = lang ++ "struct Lt<T>(T); trait Up{type X;} trait Nd<T>{} trait Dn:Up{type X; type Y:Up;} ";

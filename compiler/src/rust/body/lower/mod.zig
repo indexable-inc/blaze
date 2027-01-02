@@ -14,7 +14,6 @@ const P = h.Pat;
 const List = std.ArrayList;
 const sugar = @import("sugar.zig");
 const builtin = @import("builtin.zig");
-const overflow = @import("../overflowing.zig");
 const crate = @import("../../names/crate.zig");
 const mem = std.mem;
 
@@ -27,6 +26,7 @@ pub const Error = A.Error || error{
     BodyTooLarge,
     DuplicateRecordField,
     UnresolvedPath,
+    RemovedExpression,
     /// The names step already refused it.
     RefusedName,
     MissingBinding,
@@ -62,6 +62,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
 
 pub const Choices = struct {
     const Site = struct { literal: Place, operands: Place };
+    unsupported: ?h.Origin = null,
     pending: IdMap(E, Site) = .empty,
     borrowed: IdMap(Place, Place) = .empty,
     widen: IdMap(Place, void) = .empty,
@@ -289,8 +290,6 @@ fn Builder(comptime Names: type) type {
         trace_residual: ?ids.Def = null,
         buffer: ids.Buffer,
         depth: u16 = 0,
-        /// What the attributes around the next number say of one that does not fit.
-        wraps: ?overflow.Level = null,
         exprs: List(h.Node) = .empty,
         origins: List(h.Origin) = .empty,
         edition: ids.Edition = undefined,
@@ -327,16 +326,6 @@ fn Builder(comptime Names: type) type {
 
         pub fn tree(b: *B) *const t.Tree {
             return &b.source().tree;
-        }
-
-        /// Reads the attributes of a part of the body. The caller puts `wraps` back after it.
-        fn heed(b: *B, attrs: t.List) void {
-            if (attrs.len == 0) return;
-            const src = b.source();
-            b.wraps = overflow.Level.scoped(
-                b.wraps,
-                overflow.said(b.symbols, &src.tokens, &src.tree, src.tree.list(attrs)),
-            );
         }
 
         pub fn placeOf(b: *B, i: I) Place {
@@ -694,12 +683,19 @@ fn Builder(comptime Names: type) type {
             return defs.active(b.a, b.names, b.buffer, b.tree().list(list));
         }
 
+        pub fn attributed(b: *B, i: I) Error!I {
+            if (comptime @hasDecl(@TypeOf(b.names.*), "active")) {
+                if (!b.names.active(b.placeOf(i))) return error.RemovedExpression;
+            }
+            return b.tree().as(.expr_attrs, i).value;
+        }
+
         const Operand = struct { value: E, mode: t.Mode };
 
         fn operand(b: *B, i: I, implicit: t.Mode) Error!Operand {
             const tr = b.tree();
             var n = i;
-            while (tr.tag(n) == .expr_attrs) n = tr.as(.expr_attrs, n).value;
+            while (tr.tag(n) == .expr_attrs) n = try b.attributed(n);
             if (tr.tag(n) == .expr_mode) {
                 const x = tr.as(.expr_mode, n);
                 return .{ .value = try b.expr(x.value), .mode = x.mode };
@@ -808,9 +804,6 @@ fn Builder(comptime Names: type) type {
             defer b.a.free(entries);
             for (nodes, entries[0..nodes.len], 0..) |n, *entry, i| {
                 const f = if (T == P) b.tree().as(.pat_field, n) else b.tree().as(.expr_struct_field, n);
-                const outside = b.wraps;
-                defer b.wraps = outside;
-                b.heed(f.attrs);
                 const member_id = if (T == P) try b.pat(f.pat, context) else try b.expr(f.value);
                 entry.* = .{ .name = b.symbols.get(b.text(f.name)), .child = @backingInt(member_id), .written = i };
             }
@@ -1039,9 +1032,6 @@ fn Builder(comptime Names: type) type {
 
         pub fn statements(b: *B, i: I, x: @FieldType(t.Node, "block")) Error!E {
             const id = try b.push(i, .err);
-            const outside = b.wraps;
-            defer b.wraps = outside;
-            b.heed(x.attrs);
             if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
             const mark = b.pending_stmts.items.len;
             defer b.pending_stmts.shrinkRetainingCapacity(mark);
@@ -1094,15 +1084,12 @@ fn Builder(comptime Names: type) type {
             if (stmts.len == 0 and r.terminated) closed.* = true;
             for (stmts, 0..) |n, j| {
                 const last = j + 1 == stmts.len;
-                const outside = b.wraps;
-                defer b.wraps = outside;
                 const stmt: h.Stmt = switch (tr.get(n)) {
                     .stmt_empty => {
                         closed.* = true;
                         continue;
                     },
                     .stmt_let => |s| blk: {
-                        b.heed(s.attrs);
                         var init: h.Opt(E) = .none;
                         var look: h.Look = .moves;
                         if (s.init != .none) {
@@ -1151,7 +1138,6 @@ fn Builder(comptime Names: type) type {
                     },
                     .stmt_expr, .stmt_macro => blk: {
                         const is_macro = tr.tag(n) == .stmt_macro;
-                        if (!is_macro) b.heed(tr.as(.stmt_expr, n).attrs);
                         const semi = (last and r.terminated) or
                             (if (is_macro) tr.as(.stmt_macro, n).semi == .yes else tr.as(.stmt_expr, n).semi == .yes);
                         const v = if (is_macro) expanded: {
@@ -1599,6 +1585,12 @@ fn Builder(comptime Names: type) type {
             return b.expression(i, false);
         }
 
+        /// A probe may already have refused this exact expression at its feature gate.
+        pub fn unsupported(b: *B, i: I, err: Error) Error {
+            if (b.choices) |choices| choices.unsupported = b.origin(i);
+            return err;
+        }
+
         pub fn expression(b: *B, i: I, condition: bool) Error!E {
             if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
@@ -1621,18 +1613,9 @@ fn Builder(comptime Names: type) type {
                     return b.expression(try b.expand(i), condition);
                 },
                 .expr_paren => |x| return b.expression(x.value, condition),
-                .expr_attrs => |x| {
-                    const outside = b.wraps;
-                    defer b.wraps = outside;
-                    b.heed(x.attrs);
-                    return b.expression(x.value, condition);
-                },
+                .expr_attrs => return b.expression(try b.attributed(i), condition),
                 .expr_path => |x| try b.pathExpr(x.path),
-                .lit => blk: {
-                    var lit = try sugar.literal(b.a, b.symbols, b.source(), tr.token(i));
-                    if (lit == .int) lit.int.wraps = b.wraps;
-                    break :blk .{ .lit = lit };
-                },
+                .lit => .{ .lit = try sugar.literal(b.a, b.symbols, b.source(), tr.token(i)) },
                 .expr_binary => |x| .{ .binary = .{
                     .lhs = try b.expression(x.lhs, condition and x.op == .and_),
                     .rhs = try b.expression(x.rhs, condition and x.op == .and_),
@@ -1703,9 +1686,6 @@ fn Builder(comptime Names: type) type {
                     const start = try reserve(h.Arm, b.a, &b.arms, @intCast(enabled.len));
                     for (enabled, start..) |n, j| {
                         const arm = tr.as(.arm, n);
-                        const outside = b.wraps;
-                        defer b.wraps = outside;
-                        b.heed(arm.attrs);
                         const v: h.Arm = .{
                             .pat = try b.pat(arm.pat, .{ .look = look }),
                             .guard = if (arm.guard == .none) .none else .of(try b.expression(arm.guard, true)),
@@ -1762,7 +1742,7 @@ fn Builder(comptime Names: type) type {
                 .expr_array => |x| .{ .array = try b.sequence(E, x.elems, null) },
                 .expr_repeat => |x| .{ .repeat = .{ .value = try b.expr(x.value), .len = try b.child(x.len) } },
                 .expr_struct => |x| try b.structure(i, x),
-                .expr_yeet => return error.YeetExpression,
+                .expr_yeet => return b.unsupported(i, error.YeetExpression),
                 .expr_with => |x| return b.with(i, x),
                 .expr_for => |x| if (x.kind == .@"inline")
                     return @import("comptime.zig").loop(b, i, x)

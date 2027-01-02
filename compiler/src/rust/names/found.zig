@@ -4,6 +4,7 @@ const ids = @import("../ids.zig");
 const defs = @import("defs.zig");
 const imports = @import("imports.zig");
 const Crate = @import("crate.zig").Crate;
+const wordAt = @import("attrs.zig").wordAt;
 const Map = @import("../map.zig").Map;
 const A = std.mem.Allocator;
 const Def = ids.Def;
@@ -178,14 +179,10 @@ pub fn eligible(c: *const Crate, item: Def) bool {
     if (c.unstable(d)) |feature| if (!c.enables(feature)) return false;
     const h = c.home(d);
     for (h.attrs(d)) |p| {
-        const t = h.ast(p.buffer);
-        if (t.tag(p.node) != .attr) continue;
-        const attr = t.as(.attr, p.node);
-        const path = t.list(t.as(.path, attr.path).segments);
-        if (path.len != 1) continue;
-        const word = h.text(h.symbol(p, t.token(path[0])));
+        const word = h.text(wordAt(h, p) orelse continue);
         if (mem.eql(u8, word, "deprecated")) return false;
         if (!mem.eql(u8, word, "doc")) continue;
+        const attr = h.ast(p.buffer).as(.attr, p.node);
         const view = h.view(p.buffer);
         var i = @backingInt(attr.args.start);
         while (i < @backingInt(attr.args.end)) : (i += 1) {

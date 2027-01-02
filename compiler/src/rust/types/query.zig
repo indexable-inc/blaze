@@ -263,6 +263,13 @@ pub const Adt = struct {
         pack: ?u32 = null,
         alignment: ?u32 = null,
     };
+
+    /// Whether it is an enum whose variants have no fields and no brackets: `A` or `A = 1`, not `A()` or `A{}`.
+    pub fn unitOnly(adt: *const Adt) bool {
+        if (adt.kind != .enum_) return false;
+        for (adt.variants) |v| if (v.shape != .unit) return false;
+        return true;
+    }
 };
 
 pub const Trait = struct {

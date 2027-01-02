@@ -224,7 +224,8 @@ pub const Facts = struct {
 
     /// What a row says of `d`. `to` names definitions for the walk of `around`.
     fn scalars(f: *const Facts, out: *Sink, to: anytype, around: Def, d: Def) A.Error!void {
-        const row = f.db.crates.unkept[d.crate].row(d);
+        const c = f.db.crates.unkept[d.crate];
+        const row = c.row(d);
         out.word(@backingInt(row.kind));
         switch (row.vis) {
             .public => out.word(0),
@@ -233,10 +234,14 @@ pub const Facts = struct {
         out.word(@backingInt(meta.activeTag(row.const_context)));
         switch (row.const_context) {
             .argument, .array_length, .repeat_count, .condition, .inline_body, .record_default => {},
-            inline .parameter, .block => |p| try to.definition(out, around, p),
+            .parameter => |p| try to.definition(out, around, p),
+            .block => |p| {
+                try to.definition(out, around, p);
+                for (c.lintRulings(d).values) |ruling| out.word(if (ruling) |r| @backingInt(r) + 1 else 0);
+            },
         }
         // The names that attributes give. A macro can make one, and then no token of the attribute has it.
-        const m = f.db.crates.unkept[d.crate].metadata.items[d.index];
+        const m = c.metadata.items[d.index];
         inline for (comptime meta.fieldNames(Attrs), 0..) |field, i| {
             if (@FieldType(Attrs, field) == ?ids.Symbol) {
                 if (@field(m, field)) |s| {
@@ -639,6 +644,8 @@ fn Walk(comptime To: type) type {
             const input = 8;
             const definition = 9;
             const found = 10;
+            const lint = 11;
+            const foreign_literal = 12;
         };
 
         fn drain(w: *Self) A.Error!void {
@@ -729,12 +736,23 @@ fn Walk(comptime To: type) type {
                 }
             }
             w.out.word(@backingInt(kind));
-            w.token(p, @backingInt(t.token(p.node)));
+            const at = @backingInt(t.token(p.node));
+            w.token(p, at);
             if (c.owners.path(p)) |x| try w.partial(x);
             if (c.found_paths.count() != 0) {
                 if (c.found_paths.get(p)) |paths| {
                     w.out.word(marks.found);
                     w.out.bytes(paths);
+                }
+            }
+            // The attributes in the braces of a function also speak of the numbers before them.
+            if (kind == .lit) {
+                if (@import("names/lints.zig").foreign(c, w.d, c.view(p.buffer).tokens.context(at))) {
+                    w.out.word(marks.foreign_literal);
+                }
+                if (c.numbers.get(p)) |ruling| {
+                    w.out.word(marks.lint);
+                    w.out.word(@backingInt(ruling));
                 }
             }
             if (c.output(p)) |o| {
@@ -1000,6 +1018,31 @@ const Small = struct {
     }
 };
 
+test "rust.facts sibling blocks digest a long lint attribute once" {
+    const t = std.testing;
+    var arena: heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lint = "overflowing_literals,";
+    const block = "{ fn f() {} } ";
+    const args: [1024][lint.len]u8 = @splat(lint.*);
+    const siblings: [128][block.len]u8 = @splat(block.*);
+    const source = try mem.concat(a, u8, &.{
+        "fn g() { #[allow(", mem.sliceAsBytes(&args), ")] { ", mem.sliceAsBytes(&siblings), "} }",
+    });
+    const facts = try Small.facts(a, source, null);
+    const c = facts.db.crates.unkept[0];
+    try t.expectEqual(0, c.faults().len);
+    const g = for (facts.db.definitions) |d| {
+        if (mem.eql(u8, c.text(c.row(d).name), "g")) break d;
+    } else return error.MissingFunction;
+    var attrs: usize = 0;
+    for (try facts.nodes(a, a, g)) |p| {
+        if (c.ast(p.buffer).tag(p.node) == .attr) attrs += 1;
+    }
+    try t.expectEqual(1, attrs);
+}
+
 test "rust.facts an edit changes the parts that it is in and nothing else" {
     const t = std.testing;
     const base =
@@ -1068,6 +1111,7 @@ test "rust.facts another environment or configuration changes the parts that it 
         .{ .source = "fn one() -> bool { cfg!(on) }", .changes = "b.one" },
         .{ .source = "const ONE: &str = env!(\"X\"); fn two() -> &'static str { ONE }", .changes = "b.ONE" },
         .{ .source = "fn one(#[cfg(on)] x: u8) {}", .changes = "s.one" },
+        .{ .source = "fn one() { #[cfg_attr(on, allow(overflowing_literals))] { fn f() {} } }", .changes = "b.one" },
         .{ .source = "struct One { a: u8, #[cfg(on)] b: u8 }", .changes = "s.One c.One" },
         // What these decide is in no token of the item.
         .{ .source = "#[export_name = env!(\"X\")] fn one() {}", .changes = "s.one" },
@@ -1212,6 +1256,7 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         .{ "{ 6 }", "{ use inner::S; 6 }", true },
         .{ "{ 6 }", "{ const K: u8 = 6; static H: [u8; 2] = [K; 2]; fn own(x: u8) -> u8 { x } own(K) }", true },
         .{ "fn five() {} five()", "fn seven() {} seven()", true },
+        .{ "fn five() {} five()", "#[allow(overflowing_literals)] { fn five() -> u8 { 256 } five(); }", true },
         .{
             "{ 6 }",
             "{ #[allow(unused_imports)] use inner::S; #[inline] fn own() {} #[allow(dead_code)] static H: u8 = 1; 6 }",
