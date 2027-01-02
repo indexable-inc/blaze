@@ -35,6 +35,7 @@ comptime {
     _ = @import("ir/opt/memory_ssa.zig");
     _ = @import("ir/opt/one_test.zig");
     _ = @import("ir/opt/peval.zig");
+    _ = @import("ir/opt/pipeline.zig");
     _ = @import("ir/opt/profile.zig");
     _ = @import("ir/opt/reach.zig");
     _ = @import("ir/opt/repair.zig");

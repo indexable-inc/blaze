@@ -166,6 +166,7 @@ pub fn optimize(
     passes.begin();
     const told = to.last and forget(func, .everything);
     try passes.before.check(func, "forget", told);
+    if (told) passes.invalidateSettled();
     if (moved or cheaper or told) try passes.scalar();
     // Inlined pointer arguments carry borrow copies until `forget` drops them, hiding aligned and local slots from
     // SROA.
@@ -262,6 +263,15 @@ const Passes = struct {
     trace: ?*Trace,
     stats: OptStats = .{},
     before: Before = undefined,
+    /// True once `short_loops.run` returned `false` on the current unmodified IR.
+    short_settled: bool = false,
+    /// True once `flow.run(..., false)` returned `false` on the current unmodified IR.
+    flow_settled: bool = false,
+
+    fn invalidateSettled(p: *Passes) void {
+        p.short_settled = false;
+        p.flow_settled = false;
+    }
 
     fn begin(p: *Passes) void {
         p.before = .of(p.func);
@@ -270,11 +280,13 @@ const Passes = struct {
     /// `changed` is what the pass says of itself. The worker's memory is free again.
     fn done(p: *Passes, name: []const u8, changed: bool) !void {
         try p.before.check(p.func, name, changed);
+        if (changed) p.invalidateSettled();
         if (p.trace) |t| try t.record(p.func, name);
         p.scratch.reset();
     }
 
     fn scalar(p: *Passes) !void {
+        p.invalidateSettled();
         p.stats.merge(try optimizePassWithProfile(
             .release,
             p.allocator,
@@ -295,6 +307,7 @@ const Passes = struct {
         const joined = runs(.joins) and try @import("joins.zig").run(p.allocator, p.func, p.scratch.allocator());
         const changed = try cfg.simplify(p.allocator, p.func, p.scratch.allocator(), p.trace);
         try p.before.check(p.func, "cfg", joined or changed);
+        if (joined or changed) p.invalidateSettled();
         return joined or changed;
     }
 
@@ -358,12 +371,16 @@ const Passes = struct {
     /// Loops of a few turns, from the inside out.
     fn short(p: *Passes) !bool {
         if (!runs(.short_loops)) return false;
+        if (p.trace == null and p.short_settled) return false;
         var any = false;
         for (0..3) |_| {
             p.begin();
             const changed = try @import("short_loops.zig").run(p.allocator, p.func, p.module, p.scratch.allocator());
             try p.done("short_loops", changed);
-            if (!changed) break;
+            if (!changed) {
+                p.short_settled = true;
+                break;
+            }
             any = true;
             try p.scalar();
             _ = try p.blocks();
@@ -424,6 +441,7 @@ const Passes = struct {
             const changed = try @import("flow.zig").run(p.allocator, p.func, p.scratch.allocator(), false);
             try p.done("flow", changed);
             if (!changed) {
+                p.flow_settled = true;
                 // Ways that no longer meet leave one load above the other, and then the same tests of both words.
                 if (!moved or !try p.loads()) return;
                 moved = false;
@@ -515,11 +533,61 @@ const Passes = struct {
         if (unrolled and try p.loads()) try p.scalar();
     }
 
+    fn hasCycle(f: *const Function, scratch: Allocator) !bool {
+        const nb = f.blocks.items.len;
+        if (nb <= 1) return false;
+        const Frame = struct { b: ssa.BlockId, edge: u8 };
+        const color = try scratch.alloc(u8, nb);
+        defer scratch.free(color);
+        @memset(color, 0);
+        const stack = try scratch.alloc(Frame, nb);
+        defer scratch.free(stack);
+        color[0] = 1;
+        stack[0] = .{ .b = 0, .edge = 0 };
+        var sp: usize = 1;
+        while (sp != 0) {
+            const top = &stack[sp - 1];
+            const edges = f.terminator(top.b).edges();
+            if (top.edge >= edges.len) {
+                color[top.b] = 2;
+                sp -= 1;
+                continue;
+            }
+            const next = edges[top.edge];
+            top.edge += 1;
+            if (next == ssa.NONE or next >= nb) continue;
+            if (color[next] == 1) return true;
+            if (color[next] == 0) {
+                color[next] = 1;
+                stack[sp] = .{ .b = next, .edge = 0 };
+                sp += 1;
+            }
+        }
+        return false;
+    }
+
+    fn needsLateFlow(p: *Passes) !bool {
+        if (p.trace != null) return true;
+        if (p.func.insts.len > @import("cost.zig").flow_insts) return false;
+        if (!p.flow_settled) return true;
+        // `flow.run(..., true)` differs from `last = false` only for `udiv`/`urem` decomposition (`divide.zig`),
+        // `Borrow` copies in `thread.fits` (`!ssa.repeats` && `op == .copy`), and loop-header backedge threading.
+        const ops = p.func.insts.items(.op);
+        if (std.mem.findAny(ssa.Op, ops, &.{ .udiv, .urem }) != null) return true;
+        if (hasBorrows(p.func)) return true;
+        return hasCycle(p.func, p.scratch.allocator());
+    }
+
     fn divisions(p: *Passes) !bool {
         if (!runs(.divisions)) return false;
-        p.begin();
-        const smaller = runs(.facts) and try @import("flow.zig").run(p.allocator, p.func, p.scratch.allocator(), true);
-        try p.done("flow", smaller);
+        const run_late = runs(.facts) and try p.needsLateFlow();
+        p.scratch.reset();
+        const smaller = if (run_late) blk: {
+            p.begin();
+            const changed = try @import("flow.zig").run(p.allocator, p.func, p.scratch.allocator(), true);
+            try p.done("flow", changed);
+            break :blk changed;
+        } else false;
         p.begin();
         const reduced = try fast_math.run(p.allocator, p.func, p.scratch.allocator());
         try p.done("fast_math", reduced != 0);
@@ -527,3 +595,99 @@ const Passes = struct {
         return smaller or reduced != 0;
     }
 };
+
+test "pipeline short_settled and needsLateFlow track fixed points and late-flow triggers" {
+    const t = std.testing;
+    const a = t.allocator;
+    const makeDiamond = struct {
+        fn build(alloc: Allocator, kind: enum { plain, udiv, urem, borrow, cycle }) !Function {
+            var b = try ssa.SsaBuilder.init(alloc, "late_flow", &.{ .u64, .u64 }, .u64);
+            defer b.deinit();
+            const entry = try b.createBlock();
+            const left = try b.createBlock();
+            const right = try b.createBlock();
+            const join = try b.createBlock();
+            b.switchToBlock(entry);
+            const p0 = try b.param(0);
+            const p1 = try b.param(1);
+            try b.branch(p0, left, right);
+            b.switchToBlock(left);
+            _ = switch (kind) {
+                .udiv => try b.udiv(p0, try b.constU64(3)),
+                .urem => try b.urem(p0, try b.constU64(3)),
+                else => try b.add(p0, p1),
+            };
+            if (kind == .cycle) {
+                try b.branch(p1, left, join);
+            } else {
+                try b.jump(join);
+            }
+            b.switchToBlock(right);
+            try b.jump(join);
+            b.switchToBlock(join);
+            try b.ret(p1);
+            var f = try b.finish();
+            errdefer f.deinit(alloc);
+            if (kind == .borrow) {
+                for (f.insts.items(.op), 0..) |op, i| {
+                    if (op == .add) {
+                        f.insts.set(i, .{
+                            .op = .copy,
+                            .ty = .u64,
+                            .lhs = f.insts.items(.lhs)[i],
+                            .rhs = @bitCast(ssa.Borrow{ .input = 0, .bytes = 8, .alignment = 8, .counted = false }),
+                            .aux = 1,
+                        });
+                        break;
+                    }
+                }
+            }
+            try ssa.validateFunc(alloc, &f, null);
+            return f;
+        }
+    }.build;
+
+    var scratch: ssa.jobs.Scratch = undefined;
+    scratch.init(a);
+    defer scratch.deinit();
+
+    inline for (.{
+        .{ .kind = .plain, .expect = false },
+        .{ .kind = .udiv, .expect = true },
+        .{ .kind = .urem, .expect = true },
+        .{ .kind = .borrow, .expect = true },
+        .{ .kind = .cycle, .expect = true },
+    }) |tc| {
+        var f = try makeDiamond(a, tc.kind);
+        defer f.deinit(a);
+        var p: Passes = .{
+            .allocator = a,
+            .func = &f,
+            .scratch = &scratch,
+            .callees = &.{},
+            .module = null,
+            .layout = true,
+            .vectors = true,
+            .trace = null,
+        };
+        // Unsettled flow always requests late flow.
+        try t.expect(try p.needsLateFlow());
+        // `short()` settles on a no-op body and `narrow()` settles `flow_settled` once `flow` stops changing IR.
+        try t.expect(!try p.short());
+        try t.expect(p.short_settled);
+        try p.narrow(2);
+        try t.expect(p.flow_settled);
+        try t.expectEqual(tc.expect, try p.needsLateFlow());
+        // Tracing always bypasses the late-flow skip.
+        var trace_stub: Trace = .{ .enabled = false };
+        defer trace_stub.arena.deinit();
+        p.trace = &trace_stub;
+        try t.expect(try p.needsLateFlow());
+        p.trace = null;
+        // Mutation invalidation clears both settled flags.
+        p.invalidateSettled();
+        try t.expect(!p.short_settled);
+        try t.expect(!p.flow_settled);
+        scratch.reset();
+    }
+}
