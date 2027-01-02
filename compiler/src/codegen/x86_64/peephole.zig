@@ -1733,6 +1733,135 @@ fn deadMovePass(items: []Inst, landing_pads: []u32, tables: []DecodedTable, inco
     }
 }
 
+const ShrImm = struct { reg: u4, wide: bool, imm: u8 };
+
+fn matchShrImm(it: *const Inst) ?ShrImm {
+    if (it.kind != .normal or it.ref_idx != NONE or (it.len != 3 and it.len != 4)) return null;
+    var at: usize = 0;
+    var rex: u8 = 0;
+    if ((it.bytes[0] & 0xf0) == 0x40) {
+        rex = it.bytes[0];
+        if ((rex & 6) != 0) return null;
+        at = 1;
+    }
+    if (at + 3 != it.len or it.bytes[at] != 0xc1) return null;
+    const modrm = it.bytes[at + 1];
+    if ((modrm >> 6) != 3 or ((modrm >> 3) & 7) != 5) return null;
+    const rm: u4 = @intCast((modrm & 7) | ((rex & 1) << 3));
+    if (rm == 4) return null;
+    return .{ .reg = rm, .wide = (rex & 8) != 0, .imm = it.bytes[at + 2] };
+}
+
+fn writeMovzxHigh8(it: *Inst, dst: u4, src: u4) void {
+    assert(dst < 8 and dst != 4 and src < 4);
+    writeEncodedInst(it, &.{ 0x0f, 0xb6, 0xc0 | (@as(u8, dst) << 3) | (@as(u8, src) + 4) });
+}
+
+fn writeMov32(it: *Inst, dst: u4, src: u4) void {
+    assert(dst != 4 and src != 4);
+    var stack: [16]u8 = undefined;
+    var fba = heap.FixedBufferAllocator.init(&.{});
+    var buf = ArrayListUnmanaged(u8).initBuffer(&stack);
+    x86.enc.movReg32(&buf, fba.allocator(), @fromBackingInt(dst), @fromBackingInt(src)) catch unreachable;
+    writeEncodedInst(it, buf.items);
+}
+
+fn writeShrImm32(it: *Inst, reg: u4, imm: u8) void {
+    assert(reg != 4 and imm >= 1 and imm <= 31);
+    var stack: [16]u8 = undefined;
+    var fba = heap.FixedBufferAllocator.init(&.{});
+    var buf = ArrayListUnmanaged(u8).initBuffer(&stack);
+    x86.enc.shrImm32(&buf, fba.allocator(), @fromBackingInt(reg), imm) catch unreachable;
+    writeEncodedInst(it, buf.items);
+}
+
+/// Folds dead-temporary byte-extraction shift chains (`[mov tmp, src;] shr tmp, 1..24; movzx dst, tmp_b`)
+/// when status flags are dead:
+/// - `imm == 8` with `src` in `rax..rbx` and `dst` in `rax..rdi` -> single 3-byte `movzx dst32, ah/ch/dh/bh`;
+/// - `imm == 24` -> `[mov dst32, src32;] shr dst32, 24` (eliminating `movzx`);
+/// - `imm` in `1..23` -> retargets into `dst32` and drops the dead temporary / 64-bit REX.W prefixes.
+fn foldByteExtractPass(
+    items: []Inst,
+    landing_pads: []u32,
+    tables: []DecodedTable,
+    incoming: []u32,
+    win: bool,
+) void {
+    recomputeIncoming(items, landing_pads, tables, incoming);
+    for (items, 0..) |*it, i| {
+        if (it.dead or it.pinned) continue;
+        if (matchRegMove(it)) |m1| {
+            const shr_i = nextLive(items, i);
+            if (shr_i >= items.len or incoming[shr_i] != 0 or items[shr_i].pinned) continue;
+            const shr = matchShrImm(&items[shr_i]) orelse continue;
+            if (shr.reg != m1.dst or shr.imm == 0 or shr.imm > 24) continue;
+            const ext_i = nextLive(items, shr_i);
+            if (ext_i >= items.len or incoming[ext_i] != 0 or items[ext_i].pinned) continue;
+            const ext = matchRegExtend(&items[ext_i]) orelse continue;
+            if (ext.kind != .movzx8 or ext.src != m1.dst) continue;
+            const after = nextLive(items, ext_i);
+            if (after >= items.len or !flagsDead(items, after)) continue;
+            if (ext.dst != m1.dst and !gprDeadCfg(items, after, m1.dst, win)) continue;
+            if (shr.imm == 8 and m1.src < 4 and ext.dst < 8) {
+                writeMovzxHigh8(&items[ext_i], ext.dst, m1.src);
+                items[shr_i].dead = true;
+                killAndRedirect(items, landing_pads, tables, incoming, i, ext_i);
+                continue;
+            }
+            if (shr.imm == 24) {
+                if (ext.dst == m1.src) {
+                    writeShrImm32(&items[ext_i], ext.dst, 24);
+                    items[shr_i].dead = true;
+                    killAndRedirect(items, landing_pads, tables, incoming, i, ext_i);
+                } else {
+                    writeMov32(&items[shr_i], ext.dst, m1.src);
+                    writeShrImm32(&items[ext_i], ext.dst, 24);
+                    killAndRedirect(items, landing_pads, tables, incoming, i, shr_i);
+                }
+                continue;
+            }
+            if (ext.dst == m1.src) {
+                writeShrImm32(&items[shr_i], ext.dst, shr.imm);
+                writeRegExtend(&items[ext_i], .movzx8, ext.dst, ext.dst);
+                killAndRedirect(items, landing_pads, tables, incoming, i, shr_i);
+            } else if (ext.dst != m1.dst or shr.wide or !m1.width32) {
+                const old_len: usize = @as(usize, it.len) + items[shr_i].len + items[ext_i].len;
+                const new_len: usize = (2 + @as(usize, @intFromBool(ext.dst >= 8 or m1.src >= 8))) +
+                    (3 + @as(usize, @intFromBool(ext.dst >= 8))) +
+                    (3 + @as(usize, @intFromBool(ext.dst >= 4)));
+                if (new_len < old_len or (new_len == old_len and ext.dst != m1.dst)) {
+                    writeMov32(it, ext.dst, m1.src);
+                    writeShrImm32(&items[shr_i], ext.dst, shr.imm);
+                    writeRegExtend(&items[ext_i], .movzx8, ext.dst, ext.dst);
+                }
+            }
+            continue;
+        }
+        if (matchShrImm(it)) |shr| {
+            if (shr.imm != 8 and shr.imm != 24) continue;
+            const ext_i = nextLive(items, i);
+            if (ext_i >= items.len or incoming[ext_i] != 0 or items[ext_i].pinned) continue;
+            const ext = matchRegExtend(&items[ext_i]) orelse continue;
+            if (ext.kind != .movzx8 or ext.src != shr.reg) continue;
+            const after = nextLive(items, ext_i);
+            if (after >= items.len or !flagsDead(items, after)) continue;
+            if (ext.dst != shr.reg and !gprDeadCfg(items, after, shr.reg, win)) continue;
+            if (shr.imm == 8 and shr.reg < 4 and ext.dst < 8) {
+                writeMovzxHigh8(&items[ext_i], ext.dst, shr.reg);
+                killAndRedirect(items, landing_pads, tables, incoming, i, ext_i);
+            } else if (shr.imm == 24) {
+                if (ext.dst == shr.reg) {
+                    writeShrImm32(it, ext.dst, 24);
+                    items[ext_i].dead = true;
+                } else {
+                    writeMov32(it, ext.dst, shr.reg);
+                    writeShrImm32(&items[ext_i], ext.dst, 24);
+                }
+            }
+        }
+    }
+}
+
 const RegExtendKind = enum { movsxd, movzx8, movzx16, movsx8, movsx16 };
 const RegExtend = struct { kind: RegExtendKind, dst: u4, src: u4 };
 
@@ -4998,6 +5127,7 @@ pub fn optimize(
     try deadSpillStorePass(scratch, items, landing_pads, tables, incoming, patches.spill_start, patches.spill_end);
     try redundantZeroAndCopyPass(scratch, items, landing_pads, tables, incoming);
     deadMovePass(items, landing_pads, tables, incoming, patches.win);
+    foldByteExtractPass(items, landing_pads, tables, incoming, patches.win);
     combineLeaPass(items, landing_pads, tables, incoming, patches.win);
     foldLeaAndSpillLoadPass(items, landing_pads, tables, incoming, patches.win);
     setccFlagReusePass(items, landing_pads, tables, incoming, patches.win);
@@ -10782,5 +10912,156 @@ test "x86 peephole retargets non-RIP lea, forwards dead-RHS ALU moves, and folds
         defer a.free(orig_flags);
         try optimize(arena.allocator(), a, &c_flags, .{}, .strict, .{ .win = false });
         try testing.expectEqualSlices(u8, orig_flags, c_flags.items);
+    }
+}
+
+test "foldByteExtractPass folds high-byte and shift-24 byte extracts and retargets mid-byte shifts" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. 3-insn high-byte extract: `mov rdi, rcx; shr rdi, 8; movzx eax, dil; ret` -> `movzx eax, ch; ret`.
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.movReg64(&c, a, .rdi, .rcx);
+        try x86.enc.shrImm64(&c, a, .rdi, 8);
+        try x86.enc.movzx8(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, &.{ 0x0f, 0xb6, 0xc5, 0xc3 }, c.items);
+    }
+    // 2. 2-insn high-byte extract: `shr rbx, 8; movzx eax, bl; ret` -> `movzx eax, bh; ret` (when rbx dead? use rdx!).
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.shrImm64(&c, a, .rdx, 8);
+        try x86.enc.movzx8(&c, a, .rax, .rdx);
+        try x86.enc.xorReg32(&c, a, .rdx, .rdx);
+        try x86.enc.ret(&c, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, &.{ 0x0f, 0xb6, 0xc6, 0x31, 0xd2, 0xc3 }, c.items);
+    }
+    // 3. `shr 24 + movzx`: 3-insn (`mov rdi, rcx; shr rdi, 24; movzx eax, dil`) -> `mov eax, ecx; shr eax, 24`,
+    //    and 2-insn same-reg (`shr rax, 24; movzx eax, al`) -> `shr eax, 24`.
+    {
+        var c3: ArrayListUnmanaged(u8) = .empty;
+        defer c3.deinit(a);
+        try x86.enc.movReg64(&c3, a, .rdi, .rcx);
+        try x86.enc.shrImm64(&c3, a, .rdi, 24);
+        try x86.enc.movzx8(&c3, a, .rax, .rdi);
+        try x86.enc.ret(&c3, a);
+        try optimize(arena.allocator(), a, &c3, .{}, .strict, .{ .win = false });
+        var w3: ArrayListUnmanaged(u8) = .empty;
+        defer w3.deinit(a);
+        try x86.enc.movReg32(&w3, a, .rax, .rcx);
+        try x86.enc.shrImm32(&w3, a, .rax, 24);
+        try x86.enc.ret(&w3, a);
+        try testing.expectEqualSlices(u8, w3.items, c3.items);
+
+        var c2: ArrayListUnmanaged(u8) = .empty;
+        defer c2.deinit(a);
+        try x86.enc.shrImm64(&c2, a, .rax, 24);
+        try x86.enc.movzx8(&c2, a, .rax, .rax);
+        try x86.enc.ret(&c2, a);
+        try optimize(arena.allocator(), a, &c2, .{}, .strict, .{ .win = false });
+        var w2: ArrayListUnmanaged(u8) = .empty;
+        defer w2.deinit(a);
+        try x86.enc.shrImm32(&w2, a, .rax, 24);
+        try x86.enc.ret(&w2, a);
+        try testing.expectEqualSlices(u8, w2.items, c2.items);
+    }
+    // 4. Mid-byte extract (`shr 16`): `mov rdi, rcx; shr rdi, 16; movzx eax, dil` -> `mov eax, ecx; shr eax, 16; movzx
+    //    eax, al`.
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.movReg64(&c, a, .rdi, .rcx);
+        try x86.enc.shrImm64(&c, a, .rdi, 16);
+        try x86.enc.movzx8(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.movReg32(&w, a, .rax, .rcx);
+        try x86.enc.shrImm32(&w, a, .rax, 16);
+        try x86.enc.movzx8(&w, a, .rax, .rax);
+        try x86.enc.ret(&w, a);
+        try testing.expectEqualSlices(u8, w.items, c.items);
+    }
+    // 5. Negative controls: live `tmp`, live flags (`je`), high-8-bit ineligible dst (`r8`) / src (`rsi`), `imm == 32`.
+    {
+        // Live `tmp` (`rdx` returned alongside `rax`).
+        var c_live: ArrayListUnmanaged(u8) = .empty;
+        defer c_live.deinit(a);
+        try x86.enc.movReg64(&c_live, a, .rdx, .rcx);
+        try x86.enc.shrImm64(&c_live, a, .rdx, 8);
+        try x86.enc.movzx8(&c_live, a, .rax, .rdx);
+        try x86.enc.ret(&c_live, a);
+        const orig_live = try a.dupe(u8, c_live.items);
+        defer a.free(orig_live);
+        try optimize(arena.allocator(), a, &c_live, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_live, c_live.items);
+
+        // Live flags after `shr` (`movzx` preserves flags, `je` reads ZF from `shr`).
+        var c_flags: ArrayListUnmanaged(u8) = .empty;
+        defer c_flags.deinit(a);
+        try x86.enc.movReg64(&c_flags, a, .rdi, .rcx);
+        try x86.enc.shrImm64(&c_flags, a, .rdi, 8);
+        try x86.enc.movzx8(&c_flags, a, .rax, .rdi);
+        try x86.enc.jccRel8(&c_flags, a, .e, 1);
+        try x86.enc.ret(&c_flags, a);
+        try x86.enc.ret(&c_flags, a);
+        const orig_flags = try a.dupe(u8, c_flags.items);
+        defer a.free(orig_flags);
+        try optimize(arena.allocator(), a, &c_flags, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_flags, c_flags.items);
+
+        // `imm == 32` reads upper 32 bits of 64-bit `rcx`, so it MUST NOT narrow to 32-bit.
+        var c_32: ArrayListUnmanaged(u8) = .empty;
+        defer c_32.deinit(a);
+        try x86.enc.movReg64(&c_32, a, .rdi, .rcx);
+        try x86.enc.shrImm64(&c_32, a, .rdi, 32);
+        try x86.enc.movzx8(&c_32, a, .rax, .rdi);
+        try x86.enc.ret(&c_32, a);
+        const orig_32 = try a.dupe(u8, c_32.items);
+        defer a.free(orig_32);
+        try optimize(arena.allocator(), a, &c_32, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_32, c_32.items);
+
+        // `dst = r8` cannot encode `movzx r8d, ch` (REX forbids high-8-bit subreg), so 64-bit input narrows to 32-bit
+        // retarget (11B -> 11B, freeing `rdi`), while already-32-bit `mov ecx, edi; shr ecx, 16; movzx r8d, cl` (9B)
+        // stays intact so encoded size never grows.
+        var c_r8_live: ArrayListUnmanaged(u8) = .empty;
+        defer c_r8_live.deinit(a);
+        try x86.enc.movReg64(&c_r8_live, a, .rdi, .rcx);
+        try x86.enc.shrImm64(&c_r8_live, a, .rdi, 8);
+        try x86.enc.movzx8(&c_r8_live, a, .r8, .rdi);
+        try x86.enc.addReg64(&c_r8_live, a, .rax, .r8);
+        try x86.enc.movReg64(&c_r8_live, a, .rdx, .r8);
+        try x86.enc.ret(&c_r8_live, a);
+        try optimize(arena.allocator(), a, &c_r8_live, .{}, .strict, .{ .win = false });
+        var w_r8: ArrayListUnmanaged(u8) = .empty;
+        defer w_r8.deinit(a);
+        try x86.enc.movReg32(&w_r8, a, .r8, .rcx);
+        try x86.enc.shrImm32(&w_r8, a, .r8, 8);
+        try x86.enc.movzx8(&w_r8, a, .r8, .r8);
+        try x86.enc.addReg64(&w_r8, a, .rax, .r8);
+        try x86.enc.movReg64(&w_r8, a, .rdx, .r8);
+        try x86.enc.ret(&w_r8, a);
+        try testing.expectEqualSlices(u8, w_r8.items, c_r8_live.items);
+
+        var c_grow: ArrayListUnmanaged(u8) = .empty;
+        defer c_grow.deinit(a);
+        try x86.enc.movReg32(&c_grow, a, .rcx, .rdi);
+        try x86.enc.shrImm32(&c_grow, a, .rcx, 16);
+        try x86.enc.movzx8(&c_grow, a, .r8, .rcx);
+        try x86.enc.addReg64(&c_grow, a, .rax, .r8);
+        try x86.enc.movReg64(&c_grow, a, .rdx, .r8);
+        try x86.enc.ret(&c_grow, a);
+        const orig_grow = try a.dupe(u8, c_grow.items);
+        defer a.free(orig_grow);
+        try optimize(arena.allocator(), a, &c_grow, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_grow, c_grow.items);
     }
 }

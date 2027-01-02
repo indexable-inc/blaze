@@ -1242,7 +1242,9 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
             if (m.rm == NO) return m.load(gpr(m.reg), if (byte) 1 else 2);
             const rd = gpr(m.reg);
             if (rd == SP) return null;
-            if (byte and r.rex == null and m.rm >= 4) return null;
+            if (byte and r.rex == null and m.rm >= 4) {
+                return .{ .kind = .op, .rd = rd, .a = gpr(m.rm - 4) };
+            }
             return .{
                 .kind = .mask,
                 .rd = rd,
@@ -2872,12 +2874,23 @@ test "x86_64 decoder handles movzx r32, r8/r16 and rejects high-byte, prefixed, 
         try t.expectEqual(@as(u8, 8), m32.rd);
         try t.expectEqual(@as(u8, 15), m32.a);
         try t.expectEqual(@as(u64, 0xffff_ffff), m32.keep);
+
+        // High-8-bit `movzx r32, ah/ch/dh/bh` (no REX, rm=4..7) decodes as `.op` reading parent GPR 0..3.
+        for ([_][3]u8{
+            .{ 0x0f, 0xb6, 0xc4 }, // movzx eax, ah
+            .{ 0x0f, 0xb6, 0xc5 }, // movzx eax, ch
+            .{ 0x0f, 0xb6, 0xc6 }, // movzx eax, dh
+            .{ 0x0f, 0xb6, 0xc7 }, // movzx eax, bh
+        }, 0..) |enc, parent| {
+            const hi = (Decoder{ .code = &enc }).decode(0).?;
+            try t.expectEqual(.op, hi.kind);
+            try t.expectEqual(@as(u8, 0), hi.rd);
+            try t.expectEqual(@as(u8, @intCast(parent)), hi.a);
+            try t.expectEqual(@as(u32, 3), hi.next);
+        }
     }
     for ([_][]const u8{
-        "\x0f\xb6\xc4", // movzx eax, ah (no REX, rm=4)
-        "\x0f\xb6\xc5", // movzx eax, ch (no REX, rm=5)
-        "\x0f\xb6\xc6", // movzx eax, dh (no REX, rm=6)
-        "\x0f\xb6\xc7", // movzx eax, bh (no REX, rm=7)
+        "\x0f\xb6\xe4", // movzx esp, ah
         "\x0f\xb6\xe0", // movzx esp, al
         "\x41\x0f\xb6\xe0", // movzx esp, r8b
         "\x0f\xb7\xe0", // movzx esp, ax
