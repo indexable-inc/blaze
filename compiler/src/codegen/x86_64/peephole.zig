@@ -969,13 +969,14 @@ fn clobbersAllStatusFlags(it: *const Inst) bool {
         0x39,
         0x3b,
         0x85,
+        0xa8,
         => true,
         0x80, 0x81, 0x83 => blk: {
             if (at + 1 >= it.len) break :blk false;
             const ext = (it.bytes[at + 1] >> 3) & 7;
             break :blk ext <= 7;
         },
-        0xf7 => blk: {
+        0xf6, 0xf7 => blk: {
             if (at + 1 >= it.len) break :blk false;
             const ext = (it.bytes[at + 1] >> 3) & 7;
             break :blk ext == 0 or ext == 3;
@@ -3160,6 +3161,7 @@ fn instructionPass(
             }
         }
         if (foldCmpZero(it)) continue;
+        if (foldTestAllOnes(it)) continue;
 
         const next = nextLive(items, i);
         if (next >= items.len or incoming[next] != 0 or items[next].pinned or items[next].ref_idx != NONE) continue;
@@ -4688,9 +4690,66 @@ fn writeXorZero32(it: *Inst, reg: u4) void {
     it.step = .{ .kind = .imm, .rd = reg, .imm = 0, .flags_out = true };
 }
 
+const TestImm = struct { reg: u4, wide: bool, imm: u32 };
+
+fn matchTestImm32Or64(it: *const Inst) ?TestImm {
+    if (it.kind != .normal or it.ref_idx != NONE or (it.len != 6 and it.len != 7)) return null;
+    var at: usize = 0;
+    var rex: u8 = 0;
+    if ((it.bytes[0] & 0xf0) == 0x40) {
+        rex = it.bytes[0];
+        if ((rex & 6) != 0) return null;
+        at = 1;
+    }
+    if (at + 6 != it.len or it.bytes[at] != 0xf7) return null;
+    const modrm = it.bytes[at + 1];
+    if ((modrm >> 6) != 3 or ((modrm >> 3) & 7) != 0) return null;
+    const rm: u4 = @intCast((modrm & 7) | ((rex & 1) << 3));
+    if (rm == 4) return null;
+    return .{
+        .reg = rm,
+        .wide = (rex & 8) != 0,
+        .imm = mem.readInt(u32, it.bytes[at + 2 ..][0..4], .little),
+    };
+}
+
+/// Folds `test r32, 0xffffffff` and `test r64, -1` (6/7 bytes) into 2/3-byte
+/// `test r32, r32` / `test r64, r64` with identical status flags, unlocking
+/// downstream `deadMovePass` / `foldLeaAndSpillLoadPass` / `redundantTestPass`.
+fn foldTestAllOnes(it: *Inst) bool {
+    if (it.pinned) return false;
+    const t = matchTestImm32Or64(it) orelse return false;
+    if (t.imm != 0xffff_ffff) return false;
+    writeTestSelf(it, t.reg, !t.wide);
+    return true;
+}
+
+/// Compacts `test r32/r64, imm` (`0..0x7f`, or `0x80..0xff` when consumers only read ZF) into
+/// 2/3/4-byte `test r8, imm8` (`0xa8` for `al`, `[REX] 0xf6 /0` otherwise).
+fn compactTestImm8(items: []Inst, i: usize) bool {
+    const it = &items[i];
+    const t = matchTestImm32Or64(it) orelse return false;
+    if (t.imm > 0xff) return false;
+    if (t.imm >= 0x80) {
+        const next = nextLive(items, i);
+        if (next >= items.len or !flagConsumersSafe(items, next, .zf_only)) return false;
+    }
+    const imm8: u8 = @intCast(t.imm);
+    const reg_u8: u8 = t.reg;
+    if (reg_u8 == 0) {
+        writeEncodedInst(it, &.{ 0xa8, imm8 });
+    } else if (reg_u8 < 4) {
+        writeEncodedInst(it, &.{ 0xf6, 0xc0 | reg_u8, imm8 });
+    } else {
+        writeEncodedInst(it, &.{ 0x40 | (reg_u8 >> 3), 0xf6, 0xc0 | (reg_u8 & 7), imm8 });
+    }
+    return true;
+}
+
 /// Compacts `mov r32/r64, 0` (5/6/10 bytes) to 2/3-byte `xor r32, r32` whenever status flags are dead,
 /// or by hoisting it ahead of an immediately preceding pure flag-setting `cmp`/`test`/`ucomis*` that
-/// neither reads nor writes `r` (turning `cmp; mov r, 0; setcc` into `xor r32, r32; cmp; setcc`).
+/// neither reads nor writes `r` (turning `cmp; mov r, 0; setcc` into `xor r32, r32; cmp; setcc`),
+/// and compacts `test r32/r64, imm8` into 2/3/4-byte `test r8, imm8`.
 fn compactZeroMovPass(
     items: []Inst,
     landing_pads: []u32,
@@ -4700,6 +4759,7 @@ fn compactZeroMovPass(
     recomputeIncoming(items, landing_pads, tables, incoming);
     for (items, 0..) |*it, i| {
         if (it.dead or it.pinned or it.jt_idx != NONE) continue;
+        if (compactTestImm8(items, i)) continue;
         const reg = matchMovZero(it) orelse continue;
         if (flagsDead(items, nextLive(items, i))) {
             writeXorZero32(it, reg);
@@ -11313,5 +11373,148 @@ test "rmwMemAluPass folds dead-temp load+alu+store into memory-destination ALU a
         defer a.free(orig_mix);
         try optimize(arena.allocator(), a, &c_mix, .{}, .strict, .{ .win = false });
         try testing.expectEqualSlices(u8, orig_mix, c_mix.items);
+    }
+}
+
+test "foldTestAllOnes and compactTestImm8 shrink test-imm and unlock downstream folding" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. `test r32, 0xffffffff` and `test r64, -1` fold to `test r32, r32` / `test r64, r64`,
+    //    and `mov rdi, rax; test edi, 0xffffffff; jne` composes with `deadMovePass` -> `test eax, eax; jne`.
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.movReg64(&c, a, .rdi, .rax);
+        try x86.enc.testImm32(&c, a, .rdi, 0xffff_ffff);
+        try x86.enc.jccRel8(&c, a, .ne, 1);
+        try x86.enc.ret(&c, a);
+        try x86.enc.ret(&c, a);
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, &.{ 0x85, 0xc0, 0x75, 0x01, 0xc3, 0xc3 }, c.items);
+
+        var c64: ArrayListUnmanaged(u8) = .empty;
+        defer c64.deinit(a);
+        try x86.enc.testImm64(&c64, a, .r8, -1);
+        try x86.enc.jccRel8(&c64, a, .s, 1);
+        try x86.enc.ret(&c64, a);
+        try x86.enc.ret(&c64, a);
+        try optimize(arena.allocator(), a, &c64, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, &.{ 0x4d, 0x85, 0xc0, 0x78, 0x01, 0xc3, 0xc3 }, c64.items);
+    }
+    // 2. `test r32/r64, imm` in `0..0x7f` compacts to 2B (`al`), 3B (`bl`), and 4B (`dil`/`r8b`),
+    //    even with SF-reading `js`; `0x80..0xff` compacts only for ZF-only consumers (`je`/`jne`) and NOT `js`.
+    {
+        var c_al: ArrayListUnmanaged(u8) = .empty;
+        defer c_al.deinit(a);
+        try x86.enc.testImm32(&c_al, a, .rax, 0x10);
+        try x86.enc.jccRel8(&c_al, a, .s, 1);
+        try x86.enc.ret(&c_al, a);
+        try x86.enc.ret(&c_al, a);
+        try optimize(arena.allocator(), a, &c_al, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, &.{ 0xa8, 0x10, 0x78, 0x01, 0xc3, 0xc3 }, c_al.items);
+
+        var c_regs: ArrayListUnmanaged(u8) = .empty;
+        defer c_regs.deinit(a);
+        try x86.enc.testImm32(&c_regs, a, .rbx, 0x2);
+        try x86.enc.jccRel8(&c_regs, a, .e, 10);
+        try x86.enc.testImm64(&c_regs, a, .rdi, 0x80);
+        try x86.enc.jccRel8(&c_regs, a, .ne, 1);
+        try x86.enc.ret(&c_regs, a);
+        try x86.enc.testImm32(&c_regs, a, .r8, 0x4);
+        try x86.enc.jccRel8(&c_regs, a, .e, 1);
+        try x86.enc.ret(&c_regs, a);
+        try x86.enc.ret(&c_regs, a);
+        try optimize(arena.allocator(), a, &c_regs, .{}, .strict, .{ .win = false });
+        // `f6 c3 02` (`test bl, 2`), `74 07` (`je +7`), `40 f6 c7 80` (`test dil, 0x80`), `75 01`, `c3`,
+        // `41 f6 c0 04` (`test r8b, 4`), `74 01`, `c3`, `c3`
+        try testing.expectEqualSlices(
+            u8,
+            &.{
+                0xf6, 0xc3, 0x02, 0x74, 0x07, 0x40, 0xf6, 0xc7, 0x80, 0x75, 0x01, 0xc3, 0x41, 0xf6, 0xc0, 0x04, 0x74,
+                0x01, 0xc3, 0xc3,
+            },
+            c_regs.items,
+        );
+    }
+    // 3. Negative controls: `0x80` with `js` (SF differs between 8-bit and 32-bit) and `0x100` MUST NOT compact.
+    {
+        var c_sf: ArrayListUnmanaged(u8) = .empty;
+        defer c_sf.deinit(a);
+        try x86.enc.testImm32(&c_sf, a, .rax, 0x80);
+        try x86.enc.jccRel8(&c_sf, a, .s, 1);
+        try x86.enc.ret(&c_sf, a);
+        try x86.enc.ret(&c_sf, a);
+        const orig_sf = try a.dupe(u8, c_sf.items);
+        defer a.free(orig_sf);
+        try optimize(arena.allocator(), a, &c_sf, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_sf, c_sf.items);
+
+        var c_wide: ArrayListUnmanaged(u8) = .empty;
+        defer c_wide.deinit(a);
+        try x86.enc.testImm32(&c_wide, a, .rbx, 0x100);
+        try x86.enc.jccRel8(&c_wide, a, .e, 1);
+        try x86.enc.ret(&c_wide, a);
+        try x86.enc.ret(&c_wide, a);
+        const orig_wide = try a.dupe(u8, c_wide.items);
+        defer a.free(orig_wide);
+        try optimize(arena.allocator(), a, &c_wide, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, orig_wide, c_wide.items);
+    }
+    // 4. Compacted 8-bit `test` (`0xf6 /0` and `0xa8`) still permits hoisting `xor eax, eax` ahead of `test`.
+    {
+        var c_hoist: ArrayListUnmanaged(u8) = .empty;
+        defer c_hoist.deinit(a);
+        try x86.enc.testImm32(&c_hoist, a, .rdi, 1);
+        try x86.enc.movImm32(&c_hoist, a, .rax, 0);
+        try x86.enc.setccReg(&c_hoist, a, .ne, .rax);
+        try x86.enc.ret(&c_hoist, a);
+        try optimize(arena.allocator(), a, &c_hoist, .{}, .strict, .{ .win = false });
+        // `xor eax, eax` (`31 c0`) hoisted before `test dil, 1` (`40 f6 c7 01`); `setne al` (`0f 95 c0`); `ret` (`c3`).
+        try testing.expectEqualSlices(
+            u8,
+            &.{ 0x31, 0xc0, 0x40, 0xf6, 0xc7, 0x01, 0x0f, 0x95, 0xc0, 0xc3 },
+            c_hoist.items,
+        );
+
+        var c_hoist_al: ArrayListUnmanaged(u8) = .empty;
+        defer c_hoist_al.deinit(a);
+        try x86.enc.testImm32(&c_hoist_al, a, .rax, 1);
+        try x86.enc.movImm32(&c_hoist_al, a, .rdx, 0);
+        try x86.enc.setccReg(&c_hoist_al, a, .ne, .rdx);
+        try x86.enc.ret(&c_hoist_al, a);
+        try optimize(arena.allocator(), a, &c_hoist_al, .{}, .strict, .{ .win = false });
+        // `xor edx, edx` (`31 d2`) hoisted before `test al, 1` (`a8 01`); `setne dl` (`0f 95 c2`); `ret` (`c3`).
+        try testing.expectEqualSlices(u8, &.{ 0x31, 0xd2, 0xa8, 0x01, 0x0f, 0x95, 0xc2, 0xc3 }, c_hoist_al.items);
+
+        // Negative controls: hoisting `xor` ahead of compacted `0xa8` / `0xf6 /0` reading the same register is blocked.
+        var c_no_hoist_al: ArrayListUnmanaged(u8) = .empty;
+        defer c_no_hoist_al.deinit(a);
+        try x86.enc.testImm32(&c_no_hoist_al, a, .rax, 1);
+        try x86.enc.movImm32(&c_no_hoist_al, a, .rax, 0);
+        try x86.enc.setccReg(&c_no_hoist_al, a, .ne, .rax);
+        try x86.enc.ret(&c_no_hoist_al, a);
+        try optimize(arena.allocator(), a, &c_no_hoist_al, .{}, .strict, .{ .win = false });
+        // `test al, 1` (`a8 01`); `mov eax, 0` (`b8 00 00 00 00`); `setne al` (`0f 95 c0`); `ret` (`c3`).
+        try testing.expectEqualSlices(
+            u8,
+            &.{ 0xa8, 0x01, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x95, 0xc0, 0xc3 },
+            c_no_hoist_al.items,
+        );
+
+        var c_no_hoist_r8: ArrayListUnmanaged(u8) = .empty;
+        defer c_no_hoist_r8.deinit(a);
+        try x86.enc.testImm32(&c_no_hoist_r8, a, .r8, 1);
+        try x86.enc.movImm32(&c_no_hoist_r8, a, .r8, 0);
+        try x86.enc.setccReg(&c_no_hoist_r8, a, .ne, .r8);
+        try x86.enc.ret(&c_no_hoist_r8, a);
+        try optimize(arena.allocator(), a, &c_no_hoist_r8, .{}, .strict, .{ .win = false });
+        // `test r8b, 1` (`41 f6 c0 01`); `mov r8d, 0` (`41 b8 00 00 00 00`); `setne r8b` (`41 0f 95 c0`); `ret` (`c3`).
+        try testing.expectEqualSlices(
+            u8,
+            &.{ 0x41, 0xf6, 0xc0, 0x01, 0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x95, 0xc0, 0xc3 },
+            c_no_hoist_r8.items,
+        );
     }
 }

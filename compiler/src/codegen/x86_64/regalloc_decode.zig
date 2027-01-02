@@ -796,6 +796,11 @@ fn instruction(r: *Reader) ?Step {
             .{ .kind = .cond, .flags_in = true, .flags_need_all = (op & 0x0f) > 3, .target = r.branch(i8) }
         else
             null,
+        0xa8 => {
+            if (prefix != .none or r.rex != null) return null;
+            _ = r.byte();
+            return .{ .kind = .op, .a = RAX, .order = .compare, .flags_out = true };
+        },
         0x62 => return if (prefix != .none or r.rex != null) null else decodeEvex(r),
         0xc4 => return if (prefix != .none or r.rex != null) null else decodeVex(r),
         0xc5 => return if (prefix != .none or r.rex != null) null else decodeVex2(r),
@@ -833,6 +838,7 @@ fn instruction(r: *Reader) ?Step {
         0x80,
         0xc7,
         0xd3,
+        0xf6,
         0xf7,
         0xff,
         0x86,
@@ -1092,6 +1098,12 @@ fn instruction(r: *Reader) ?Step {
             };
             const eff = r.byte() & (if (r.wide) @as(u8, 63) else 31);
             return .{ .kind = .op, .rd = rm, .a = rm, .flags_clobber = eff != 0 };
+        },
+        0xf6 => {
+            if (prefix != .none or r.wide or m.reg != 0) return null;
+            if (r.rex == null and m.rm >= 4) return null;
+            _ = r.byte();
+            return .{ .kind = .op, .a = rm, .order = .compare, .flags_out = true };
         },
         0xf7 => {
             if (prefix != .none) return null;
