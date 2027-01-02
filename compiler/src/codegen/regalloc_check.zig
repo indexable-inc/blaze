@@ -215,6 +215,227 @@ pub const Input = struct {
         default_target: u32,
     };
 
+    /// Parsed pure single-block branch predicate on a switch scrutinee (`cmp_eq`/`cmp_ne`/`cmp_ult`/
+    /// `cmp_ule` on `scrutinee` or a constant `sub`/`add` offset, or a 64-bit bitmask `(mask >> (x -% off)) & 1`).
+    pub const SwitchNode = struct {
+        scrutinee: u32,
+        offset_inst: u32 = NONE,
+        lsr_inst: u32 = NONE,
+        and_inst: u32 = NONE,
+        true_blk: u32,
+        false_blk: u32,
+        kind: Kind,
+
+        pub const Kind = union(enum) {
+            cmp: struct { op: ssa.Op, offset: u64, k: u64, swapped: bool },
+            mask: struct { offset: u64, mask: u64, invert: bool },
+        };
+
+        /// Evaluates the predicate on unsigned value `v`, returning the next block or `null` if a
+        /// bitmask shift count would be `>= 64`.
+        pub fn step(self: SwitchNode, v: u64) ?u32 {
+            switch (self.kind) {
+                .cmp => |cm| {
+                    const adj = v -% cm.offset;
+                    const lhs_v = if (cm.swapped) cm.k else adj;
+                    const rhs_v = if (cm.swapped) adj else cm.k;
+                    const taken = switch (cm.op) {
+                        .cmp_eq => lhs_v == rhs_v,
+                        .cmp_ne => lhs_v != rhs_v,
+                        .cmp_ult => lhs_v < rhs_v,
+                        .cmp_ule => lhs_v <= rhs_v,
+                        else => unreachable,
+                    };
+                    return if (taken) self.true_blk else self.false_blk;
+                },
+                .mask => |m| {
+                    const shift = v -% m.offset;
+                    if (shift >= 64) return null;
+                    const bit = ((m.mask >> @intCast(shift)) & 1) != 0;
+                    const taken = if (m.invert) !bit else bit;
+                    return if (taken) self.true_blk else self.false_blk;
+                },
+            }
+        }
+    };
+
+    fn peelSwitchExpr(f: *const ssa.Function, expr: u32, want_scrut: ?u32) ?struct {
+        scrut: u32,
+        offset: u64,
+        offset_inst: u32,
+    } {
+        const ops = f.insts.items(.op);
+        const tys = f.insts.items(.ty);
+        if (expr >= ops.len) return null;
+        if (want_scrut == null or expr == want_scrut.?) {
+            const ty = tys[expr];
+            if (!ty.isFloat() and ty != .u16 and !ty.isPair() and !ty.isVector() and ops[expr] != .const_u64) {
+                if (want_scrut != null) return .{ .scrut = expr, .offset = 0, .offset_inst = NONE };
+            }
+        }
+        const inst = f.insts.get(expr);
+        if ((inst.op == .sub or inst.op == .add) and inst.ty == .u64) {
+            if (inst.rhs < ops.len and
+                ops[inst.rhs] == .const_u64 and
+                inst.lhs < ops.len and
+                ops[inst.lhs] != .const_u64)
+            {
+                const scrut = inst.lhs;
+                if (want_scrut == null or scrut == want_scrut.?) {
+                    const st = tys[scrut];
+                    if (!st.isFloat() and st != .u16 and !st.isPair() and !st.isVector()) {
+                        const c = f.constValueAt(inst.rhs);
+                        return .{
+                            .scrut = scrut,
+                            .offset = if (inst.op == .sub) c else 0 -% c,
+                            .offset_inst = expr,
+                        };
+                    }
+                }
+            } else if (inst.op == .add and inst.lhs < ops.len and ops[inst.lhs] == .const_u64 and
+                inst.rhs < ops.len and ops[inst.rhs] != .const_u64)
+            {
+                const scrut = inst.rhs;
+                if (want_scrut == null or scrut == want_scrut.?) {
+                    const st = tys[scrut];
+                    if (!st.isFloat() and st != .u16 and !st.isPair() and !st.isVector()) {
+                        return .{
+                            .scrut = scrut,
+                            .offset = 0 -% f.constValueAt(inst.lhs),
+                            .offset_inst = expr,
+                        };
+                    }
+                }
+            }
+        }
+        if (want_scrut == null) {
+            const ty = tys[expr];
+            if (!ty.isFloat() and ty != .u16 and !ty.isPair() and !ty.isVector() and ops[expr] != .const_u64) {
+                return .{ .scrut = expr, .offset = 0, .offset_inst = NONE };
+            }
+        }
+        return null;
+    }
+
+    /// Matches a pure switch-DAG branch block `b` on `want_scrut` (or discovers the scrutinee when `null`).
+    pub fn matchSwitchNode(f: *const ssa.Function, b: u32, want_scrut: ?u32, allow_mask: bool) ?SwitchNode {
+        const blk = f.blocks.items[b];
+        if (blk.inst_end < blk.inst_start + 3) return null;
+        const br_idx = blk.inst_end - 1;
+        const cond_idx = blk.inst_end - 2;
+        const ops = f.insts.items(.op);
+        const tys = f.insts.items(.ty);
+        const br = f.insts.get(br_idx);
+        if (br.op != .branch or br.lhs != cond_idx or br.rhs == br.aux) return null;
+        const cond = f.insts.get(cond_idx);
+
+        // 1. Comparison predicate: `cmp_eq`, `cmp_ne`, `cmp_ult`, `cmp_ule` against a constant.
+        if (cond.op == .cmp_eq or cond.op == .cmp_ne or cond.op == .cmp_ult or cond.op == .cmp_ule) {
+            var expr: u32 = NONE;
+            var key_id: u32 = NONE;
+            var swapped = false;
+            if (cond.rhs < ops.len and
+                ops[cond.rhs] == .const_u64 and
+                cond.lhs < ops.len and
+                ops[cond.lhs] != .const_u64)
+            {
+                expr = cond.lhs;
+                key_id = cond.rhs;
+            } else if (cond.lhs < ops.len and
+                ops[cond.lhs] == .const_u64 and
+                cond.rhs < ops.len and
+                ops[cond.rhs] != .const_u64)
+            {
+                expr = cond.rhs;
+                key_id = cond.lhs;
+                swapped = true;
+            } else {
+                return null;
+            }
+            const k = f.constValueAt(key_id);
+            // Check bitmask wrapped in `cmp_eq/cmp_ne(bit_and(lsr(mask, from), 1), 0)` when `allow_mask`.
+            if (allow_mask and (cond.op == .cmp_eq or cond.op == .cmp_ne) and k == 0 and
+                expr < ops.len and ops[expr] == .bit_and)
+            {
+                if (matchBitmaskAnd(f, expr, want_scrut)) |bm| {
+                    return .{
+                        .scrutinee = bm.scrut,
+                        .offset_inst = bm.offset_inst,
+                        .lsr_inst = bm.lsr_inst,
+                        .and_inst = expr,
+                        .true_blk = br.rhs,
+                        .false_blk = br.aux,
+                        .kind = .{ .mask = .{
+                            .offset = bm.offset,
+                            .mask = bm.mask,
+                            .invert = cond.op == .cmp_eq,
+                        } },
+                    };
+                }
+            }
+            const peeled = peelSwitchExpr(f, expr, want_scrut) orelse return null;
+            const expr_ty = tys[expr];
+            if (expr_ty == .u32) {
+                if (k > math.maxInt(u32)) return null;
+            } else if (expr_ty == .u8) {
+                if (k > 255) return null;
+            }
+            return .{
+                .scrutinee = peeled.scrut,
+                .offset_inst = peeled.offset_inst,
+                .true_blk = br.rhs,
+                .false_blk = br.aux,
+                .kind = .{ .cmp = .{ .op = cond.op, .offset = peeled.offset, .k = k, .swapped = swapped } },
+            };
+        }
+
+        // 2. Direct bitmask branch: `bit_and(lsr(const(mask), expr), const(1))` (from `sets.zig`).
+        if (allow_mask and cond.op == .bit_and) {
+            const bm = matchBitmaskAnd(f, cond_idx, want_scrut) orelse return null;
+            return .{
+                .scrutinee = bm.scrut,
+                .offset_inst = bm.offset_inst,
+                .lsr_inst = bm.lsr_inst,
+                .and_inst = cond_idx,
+                .true_blk = br.rhs,
+                .false_blk = br.aux,
+                .kind = .{ .mask = .{ .offset = bm.offset, .mask = bm.mask, .invert = false } },
+            };
+        }
+        return null;
+    }
+
+    fn matchBitmaskAnd(f: *const ssa.Function, and_idx: u32, want_scrut: ?u32) ?struct {
+        scrut: u32,
+        offset: u64,
+        offset_inst: u32,
+        lsr_inst: u32,
+        mask: u64,
+    } {
+        const ops = f.insts.items(.op);
+        const and_inst = f.insts.get(and_idx);
+        if (and_inst.op != .bit_and) return null;
+        var lsr_id: u32 = NONE;
+        if (and_inst.rhs < ops.len and ops[and_inst.rhs] == .const_u64 and f.constValueAt(and_inst.rhs) == 1) {
+            lsr_id = and_inst.lhs;
+        } else if (and_inst.lhs < ops.len and ops[and_inst.lhs] == .const_u64 and f.constValueAt(and_inst.lhs) == 1) {
+            lsr_id = and_inst.rhs;
+        } else {
+            return null;
+        }
+        if (lsr_id >= ops.len or ops[lsr_id] != .lsr) return null;
+        const lsr_inst = f.insts.get(lsr_id);
+        if (lsr_inst.ty != .u64 or lsr_inst.lhs >= ops.len or ops[lsr_inst.lhs] != .const_u64) return null;
+        const peeled = peelSwitchExpr(f, lsr_inst.rhs, want_scrut) orelse return null;
+        return .{
+            .scrut = peeled.scrut,
+            .offset = peeled.offset,
+            .offset_inst = peeled.offset_inst,
+            .lsr_inst = lsr_id,
+            .mask = f.constValueAt(lsr_inst.lhs),
+        };
+    }
+
     /// Sound unsigned upper bound for a 64-bit SSA integer value derived strictly from its local
     /// defining instructions. Does not follow `.copy` because x86-64 lowering rewrites bit-count
     /// and byte-swap instructions into `.copy` placeholders in the lowered function.
@@ -897,13 +1118,20 @@ pub fn For(comptime Isa: type) type {
 
         fn validateJumpTables(c: *Self) Error!void {
             const blocks = c.in.f.blocks.items;
+            var in_dag: []bool = &.{};
+            var dag_nodes: []Input.SwitchNode = &.{};
+            var dfs_state: []u2 = &.{};
+            var def_jt: []u32 = &.{};
+            var ab_jt: []u32 = &.{};
+            var has_exhaustive_dag = false;
             for (c.in.jump_tables, 0..) |jt, jt_idx| {
+                const min_ab: usize = if (jt.exhaustive) 3 else 5;
                 if (jt.head >= blocks.len or
                     jt.default_target >= blocks.len or
                     jt.scrutinee >= c.ops.len or
                     jt.targets.len < 6 or
                     jt.targets.len > 256 or
-                    jt.absorbed.len < 5 or
+                    jt.absorbed.len < min_ab or
                     c.jt_by_head[jt.head] != NONE or
                     c.absorbed[jt.head])
                 {
@@ -925,6 +1153,136 @@ pub fn For(comptime Isa: type) type {
                     if (max_bound >= jt.targets.len) {
                         return c.fail(.wrong_edge, NONE, jt.scrutinee, .junk);
                     }
+                    if (!has_exhaustive_dag) {
+                        in_dag = try c.a.alloc(bool, blocks.len);
+                        @memset(in_dag, false);
+                        dag_nodes = try c.a.alloc(Input.SwitchNode, blocks.len);
+                        dfs_state = try c.a.alloc(u2, blocks.len);
+                        @memset(dfs_state, 0);
+                        def_jt = try c.a.alloc(u32, c.ops.len);
+                        @memset(def_jt, NONE);
+                        ab_jt = try c.a.alloc(u32, blocks.len);
+                        @memset(ab_jt, NONE);
+                        has_exhaustive_dag = true;
+                    }
+                    defer {
+                        in_dag[jt.head] = false;
+                        dfs_state[jt.head] = 0;
+                        for (jt.absorbed) |ab| {
+                            if (ab < blocks.len) {
+                                in_dag[ab] = false;
+                                dfs_state[ab] = 0;
+                            }
+                        }
+                    }
+                    in_dag[jt.head] = true;
+                    for (jt.absorbed) |ab| {
+                        if (ab >= blocks.len or
+                            ab == jt.head or
+                            in_dag[ab] or
+                            c.absorbed[ab] or
+                            c.jt_by_head[ab] != NONE)
+                        {
+                            return c.fail(.wrong_edge, NONE, ab, .junk);
+                        }
+                        in_dag[ab] = true;
+                    }
+                    const head_node = Input.matchSwitchNode(c.in.f, jt.head, jt.scrutinee, false) orelse
+                        return c.fail(.unsupported, NONE, jt.head, .junk);
+                    if (head_node.offset_inst != NONE) return c.fail(.unsupported, NONE, jt.head, .junk);
+                    dag_nodes[jt.head] = head_node;
+                    for (jt.absorbed) |ab| {
+                        const preds = c.in.f.predsOf(ab);
+                        if (preds.len == 0) return c.fail(.wrong_edge, NONE, ab, .junk);
+                        for (preds) |p| {
+                            if (p >= blocks.len or !in_dag[p]) return c.fail(.wrong_edge, NONE, ab, .junk);
+                        }
+                        const ab_blk = blocks[ab];
+                        if (ab_blk.inst_start + 1 < ab_blk.inst_end and
+                            c.ops[ab_blk.inst_start + 1] == .phi)
+                        {
+                            return c.fail(.unsupported, NONE, ab, .junk);
+                        }
+                        const node = Input.matchSwitchNode(c.in.f, ab, jt.scrutinee, true) orelse
+                            return c.fail(.unsupported, NONE, ab, .junk);
+                        dag_nodes[ab] = node;
+                        const cond_idx = ab_blk.inst_end - 2;
+                        for (ab_blk.inst_start..ab_blk.inst_end - 1) |k| {
+                            if (k == cond_idx or k == node.offset_inst or k == node.lsr_inst or k == node.and_inst) {
+                                def_jt[k] = @intCast(jt_idx);
+                                continue;
+                            }
+                            switch (c.ops[k]) {
+                                .block, .nop => {},
+                                .const_u64 => {
+                                    const loc = c.in.locs[k];
+                                    if (loc.tag != .remat and loc.tag != .none) {
+                                        return c.fail(.unsupported, NONE, @intCast(k), .junk);
+                                    }
+                                },
+                                else => return c.fail(.unsupported, NONE, @intCast(k), .junk),
+                            }
+                        }
+                    }
+                    // Structural 3-color DFS from `jt.head`: prove acyclicity, full reachability of every
+                    // absorbed block, phi-free validity of all outgoing edges, and that `default_target`
+                    // is an actual outgoing destination of the DAG.
+                    var stack = try c.a.alloc(struct { blk: u32, child: u8 }, jt.absorbed.len + 2);
+                    var sp: usize = 0;
+                    dfs_state[jt.head] = 1;
+                    stack[0] = .{ .blk = jt.head, .child = 0 };
+                    sp = 1;
+                    var saw_default = false;
+                    while (sp > 0) {
+                        const top = &stack[sp - 1];
+                        if (top.child >= 2) {
+                            dfs_state[top.blk] = 2;
+                            sp -= 1;
+                            continue;
+                        }
+                        const node = dag_nodes[top.blk];
+                        const succ = if (top.child == 0) node.true_blk else node.false_blk;
+                        top.child += 1;
+                        if (succ >= blocks.len) return c.fail(.wrong_edge, NONE, succ, .junk);
+                        if (in_dag[succ]) {
+                            if (dfs_state[succ] == 1) return c.fail(.wrong_edge, NONE, succ, .junk);
+                            if (dfs_state[succ] == 0) {
+                                dfs_state[succ] = 1;
+                                debug.assert(sp < stack.len);
+                                stack[sp] = .{ .blk = succ, .child = 0 };
+                                sp += 1;
+                            }
+                        } else {
+                            if (c.absorbed[succ]) return c.fail(.wrong_edge, NONE, succ, .junk);
+                            if (blocks[succ].inst_start + 1 < blocks[succ].inst_end and
+                                c.ops[blocks[succ].inst_start + 1] == .phi)
+                            {
+                                return c.fail(.unsupported, NONE, succ, .junk);
+                            }
+                            if (succ == jt.default_target) saw_default = true;
+                        }
+                    }
+                    for (jt.absorbed) |ab| {
+                        if (dfs_state[ab] != 2) return c.fail(.wrong_edge, NONE, ab, .junk);
+                    }
+                    if (!saw_default) return c.fail(.wrong_edge, NONE, jt.default_target, .junk);
+                    for (0..jt.targets.len) |v| {
+                        var cur: u32 = jt.head;
+                        var steps: usize = 0;
+                        while (in_dag[cur]) {
+                            if (steps > jt.absorbed.len) return c.fail(.wrong_edge, NONE, cur, .junk);
+                            cur = dag_nodes[cur].step(v) orelse return c.fail(.wrong_edge, NONE, cur, .junk);
+                            if (cur >= blocks.len) return c.fail(.wrong_edge, NONE, cur, .junk);
+                            steps += 1;
+                        }
+                        if (cur != jt.targets[v]) return c.fail(.wrong_edge, NONE, jt.head, .junk);
+                    }
+                    for (jt.absorbed) |ab| {
+                        c.absorbed[ab] = true;
+                        ab_jt[ab] = @intCast(jt_idx);
+                    }
+                    c.jt_by_head[jt.head] = @intCast(jt_idx);
+                    continue;
                 }
                 var expected: [256]u32 = undefined;
                 var assigned: [256]bool = @splat(false);
@@ -1012,6 +1370,21 @@ pub fn For(comptime Isa: type) type {
                     return c.fail(.wrong_edge, NONE, jt.head, .junk);
                 }
                 c.jt_by_head[jt.head] = @intCast(jt_idx);
+            }
+            if (has_exhaustive_dag) {
+                // Reject any definition inside an exhaustive DAG's absorbed blocks that is used by any
+                // block outside that same DAG's absorbed set (including other DAGs' absorbed blocks).
+                for (blocks, 0..) |blk, b_idx| {
+                    const owner = ab_jt[b_idx];
+                    for (blk.inst_start..blk.inst_end) |k| {
+                        var ops_it = c.in.f.operands(@intCast(k));
+                        while (ops_it.next()) |op| {
+                            if (op.value < def_jt.len and def_jt[op.value] != NONE and def_jt[op.value] != owner) {
+                                return c.fail(.unsupported, NONE, op.value, .junk);
+                            }
+                        }
+                    }
+                }
             }
         }
 
