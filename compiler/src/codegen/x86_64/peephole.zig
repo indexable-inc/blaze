@@ -1391,6 +1391,16 @@ fn deadMovePass(items: []Inst, landing_pads: []u32, tables: []DecodedTable, inco
                 }
             }
         }
+        {
+            const after = nextLive(items, next);
+            if (after < items.len and
+                gprDeadCfg(items, after, m1.dst, win) and
+                retargetRegCmpOrTest(&items[next], m1.dst, m1.src, m1.width32))
+            {
+                killAndRedirect(items, landing_pads, tables, incoming, i, next);
+                continue;
+            }
+        }
         if (m1.width32) continue;
         if (matchMov64(&items[next])) |m2| {
             if (m2.src != m1.dst or m2.dst == m1.dst) continue;
@@ -1486,6 +1496,89 @@ fn writeRegExtend(it: *Inst, kind: RegExtendKind, dst: u4, src: u4) void {
         .movsx16 => x86.enc.movsx16(&buf, fba.allocator(), d, s) catch unreachable,
     }
     writeEncodedInst(it, buf.items);
+}
+
+/// Retargets a reg-reg or reg-imm 32/64-bit `cmp`/`test` from `old_reg` to `new_reg` when `old_reg` dies
+/// immediately after `it` (preserving exact operand order and rejecting 32-bit zero-extending moves into 64-bit ops).
+fn retargetRegCmpOrTest(it: *Inst, old_reg: u4, new_reg: u4, m1_width32: bool) bool {
+    assert(old_reg != 4 and new_reg != 4);
+    if (it.kind != .normal or it.ref_idx != NONE or it.len < 2) return false;
+    var at: usize = 0;
+    var rex: u8 = 0;
+    if ((it.bytes[0] & 0xf0) == 0x40) {
+        rex = it.bytes[0];
+        at = 1;
+    }
+    if ((rex & 2) != 0 or at + 1 >= it.len) return false;
+    const wide = (rex & 8) != 0;
+    if (m1_width32 and wide) return false;
+    const op = it.bytes[at];
+    const modrm = it.bytes[at + 1];
+    if ((modrm >> 6) != 3) return false;
+
+    var stack: [16]u8 = undefined;
+    var fba = heap.FixedBufferAllocator.init(&.{});
+    var buf = ArrayListUnmanaged(u8).initBuffer(&stack);
+    const nr: x86.Reg = @fromBackingInt(new_reg);
+
+    if ((op == 0x83 and at + 3 == it.len) or (op == 0x81 and at + 6 == it.len)) {
+        if ((rex & 4) != 0 or ((modrm >> 3) & 7) != 7) return false;
+        const rm: u4 = @intCast((modrm & 7) | ((rex & 1) << 3));
+        if (rm != old_reg) return false;
+        const imm_val: i32 = if (op == 0x83)
+            @as(i8, @bitCast(it.bytes[at + 2]))
+        else
+            mem.readInt(i32, it.bytes[at + 2 ..][0..4], .little);
+        if (wide) {
+            x86.enc.cmpImm64(&buf, fba.allocator(), nr, imm_val) catch unreachable;
+        } else {
+            x86.enc.cmpImm32(&buf, fba.allocator(), nr, imm_val) catch unreachable;
+        }
+        writeEncodedInst(it, buf.items);
+        return true;
+    }
+    if (op == 0x39 and at + 2 == it.len) {
+        const reg: u4 = @intCast(((modrm >> 3) & 7) | ((rex >> 2 & 1) << 3));
+        const rm: u4 = @intCast((modrm & 7) | ((rex & 1) << 3));
+        if (reg == 4 or rm == 4 or (reg != old_reg and rm != old_reg)) return false;
+        const new_lhs: x86.Reg = @fromBackingInt(if (rm == old_reg) new_reg else rm);
+        const new_rhs: x86.Reg = @fromBackingInt(if (reg == old_reg) new_reg else reg);
+        if (wide) {
+            x86.enc.cmpReg64(&buf, fba.allocator(), new_lhs, new_rhs) catch unreachable;
+        } else {
+            x86.enc.cmpReg32(&buf, fba.allocator(), new_lhs, new_rhs) catch unreachable;
+        }
+        writeEncodedInst(it, buf.items);
+        return true;
+    }
+    if (op == 0x85 and at + 2 == it.len) {
+        const reg: u4 = @intCast(((modrm >> 3) & 7) | ((rex >> 2 & 1) << 3));
+        const rm: u4 = @intCast((modrm & 7) | ((rex & 1) << 3));
+        if (reg == 4 or rm == 4 or (reg != old_reg and rm != old_reg)) return false;
+        const new_dst: x86.Reg = @fromBackingInt(if (rm == old_reg) new_reg else rm);
+        const new_src: x86.Reg = @fromBackingInt(if (reg == old_reg) new_reg else reg);
+        if (wide) {
+            x86.enc.testReg64(&buf, fba.allocator(), new_dst, new_src) catch unreachable;
+        } else {
+            x86.enc.testReg32(&buf, fba.allocator(), new_dst, new_src) catch unreachable;
+        }
+        writeEncodedInst(it, buf.items);
+        return true;
+    }
+    if (op == 0xf7 and at + 6 == it.len) {
+        if ((rex & 4) != 0 or ((modrm >> 3) & 7) != 0) return false;
+        const rm: u4 = @intCast((modrm & 7) | ((rex & 1) << 3));
+        if (rm != old_reg) return false;
+        const raw = mem.readInt(u32, it.bytes[at + 2 ..][0..4], .little);
+        if (wide) {
+            x86.enc.testImm64(&buf, fba.allocator(), nr, @bitCast(raw)) catch unreachable;
+        } else {
+            x86.enc.testImm32(&buf, fba.allocator(), nr, raw) catch unreachable;
+        }
+        writeEncodedInst(it, buf.items);
+        return true;
+    }
+    return false;
 }
 
 /// If `it` is `add/or/and/sub/xor reg, imm8/imm32` (32-bit or 64-bit, `reg == zero_reg`), rewrites `it` to load the
@@ -9043,5 +9136,115 @@ test "peephole folds mov+extend and zero+imm-alu chains with liveness and encodi
         const before_adc = try arena.allocator().dupe(u8, adc_code.items);
         try optimize(arena.allocator(), a, &adc_code, .{}, .strict, .{ .win = false });
         try testing.expectEqualSlices(u8, before_adc, adc_code.items);
+    }
+}
+
+test "peephole folds dead-destination mov into adjacent reg/imm cmp and test" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. `mov rdi, rax; cmp rdi, 1; sete al; ret` -> `cmp rax, 1; sete al; ret`.
+    {
+        var code: ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(a);
+        try x86.enc.movReg64(&code, a, .rdi, .rax);
+        try x86.enc.cmpImm64(&code, a, .rdi, 1);
+        try x86.enc.setccReg(&code, a, .e, .rax);
+        try x86.enc.ret(&code, a);
+        var want: ArrayListUnmanaged(u8) = .empty;
+        defer want.deinit(a);
+        try x86.enc.cmpImm64(&want, a, .rax, 1);
+        try x86.enc.setccReg(&want, a, .e, .rax);
+        try x86.enc.ret(&want, a);
+        try optimize(arena.allocator(), a, &code, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, want.items, code.items);
+    }
+
+    // 2. `mov rsi, rax; cmp rsi, rbx; seta al; ret` -> `cmp rax, rbx; seta al; ret` (plus RHS replacement preserving
+    //    `cmp` operand order).
+    {
+        var c39: ArrayListUnmanaged(u8) = .empty;
+        defer c39.deinit(a);
+        try x86.enc.movReg64(&c39, a, .rsi, .rax);
+        try x86.enc.cmpReg64(&c39, a, .rsi, .rbx);
+        try x86.enc.setccReg(&c39, a, .a, .rax);
+        try x86.enc.ret(&c39, a);
+        var want39: ArrayListUnmanaged(u8) = .empty;
+        defer want39.deinit(a);
+        try x86.enc.cmpReg64(&want39, a, .rax, .rbx);
+        try x86.enc.setccReg(&want39, a, .a, .rax);
+        try x86.enc.ret(&want39, a);
+        try optimize(arena.allocator(), a, &c39, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, want39.items, c39.items);
+
+        // `mov rdi, rdx; cmp rbx, rdi; setl al; ret` (rhs replacement) -> `cmp rbx, rdx; setl al; ret`.
+        var c_rhs: ArrayListUnmanaged(u8) = .empty;
+        defer c_rhs.deinit(a);
+        try x86.enc.movReg64(&c_rhs, a, .rdi, .rdx);
+        try x86.enc.cmpReg64(&c_rhs, a, .rbx, .rdi);
+        try x86.enc.setccReg(&c_rhs, a, .l, .rax);
+        try x86.enc.ret(&c_rhs, a);
+        var want_rhs: ArrayListUnmanaged(u8) = .empty;
+        defer want_rhs.deinit(a);
+        try x86.enc.cmpReg64(&want_rhs, a, .rbx, .rdx);
+        try x86.enc.setccReg(&want_rhs, a, .l, .rax);
+        try x86.enc.ret(&want_rhs, a);
+        try optimize(arena.allocator(), a, &c_rhs, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, want_rhs.items, c_rhs.items);
+    }
+
+    // 3. `mov edi, edx; cmp edi, 14; sete al; ret` and `mov rdi, rsi; test rdi, 0x100; setne al; ret` both fold.
+    {
+        var c32: ArrayListUnmanaged(u8) = .empty;
+        defer c32.deinit(a);
+        try x86.enc.movReg32(&c32, a, .rdi, .rdx);
+        try x86.enc.cmpImm32(&c32, a, .rdi, 14);
+        try x86.enc.setccReg(&c32, a, .e, .rax);
+        try x86.enc.ret(&c32, a);
+        var want32: ArrayListUnmanaged(u8) = .empty;
+        defer want32.deinit(a);
+        try x86.enc.cmpImm32(&want32, a, .rdx, 14);
+        try x86.enc.setccReg(&want32, a, .e, .rax);
+        try x86.enc.ret(&want32, a);
+        try optimize(arena.allocator(), a, &c32, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, want32.items, c32.items);
+
+        var timm: ArrayListUnmanaged(u8) = .empty;
+        defer timm.deinit(a);
+        try x86.enc.movReg64(&timm, a, .rdi, .rsi);
+        try x86.enc.testImm64(&timm, a, .rdi, 0x100);
+        try x86.enc.setccReg(&timm, a, .ne, .rax);
+        try x86.enc.ret(&timm, a);
+        var want_t: ArrayListUnmanaged(u8) = .empty;
+        defer want_t.deinit(a);
+        try x86.enc.testImm64(&want_t, a, .rsi, 0x100);
+        try x86.enc.setccReg(&want_t, a, .ne, .rax);
+        try x86.enc.ret(&want_t, a);
+        try optimize(arena.allocator(), a, &timm, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, want_t.items, timm.items);
+    }
+
+    // 4. Negative controls: 32-bit zero-extending `mov edi, edx; cmp rdi, 1` must NOT fold, and live `dst` stays.
+    {
+        var mismatch: ArrayListUnmanaged(u8) = .empty;
+        defer mismatch.deinit(a);
+        try x86.enc.movReg32(&mismatch, a, .rdi, .rdx);
+        try x86.enc.cmpImm64(&mismatch, a, .rdi, 1);
+        try x86.enc.setccReg(&mismatch, a, .e, .rax);
+        try x86.enc.ret(&mismatch, a);
+        const before_m = try arena.allocator().dupe(u8, mismatch.items);
+        try optimize(arena.allocator(), a, &mismatch, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, before_m, mismatch.items);
+
+        var live_dst: ArrayListUnmanaged(u8) = .empty;
+        defer live_dst.deinit(a);
+        try x86.enc.movReg64(&live_dst, a, .rax, .rdi);
+        try x86.enc.cmpImm64(&live_dst, a, .rax, 1);
+        try x86.enc.cmovReg64(&live_dst, a, .e, .rax, .rsi);
+        try x86.enc.ret(&live_dst, a);
+        const before_l = try arena.allocator().dupe(u8, live_dst.items);
+        try optimize(arena.allocator(), a, &live_dst, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, before_l, live_dst.items);
     }
 }
