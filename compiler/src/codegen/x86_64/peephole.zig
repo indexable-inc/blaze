@@ -1221,68 +1221,213 @@ fn writesZeroExt32(it: *const Inst) ?u4 {
 
 /// Eliminates redundant zero-register writes (`xor r32/r64, r32/r64`, `mov r, 0`, `vpxor`/`pxor`),
 /// redundant self-zero-extensions (`mov r32, r32` on an already 32-bit zero-extended GPR),
-/// and redundant/copy-back 64-bit GPR moves across straight-line runs (including across `cmp`/`test`/`jcc`).
+/// and redundant/copy-back 64-bit GPR moves across straight-line runs, `jcc` fallthrough, and
+/// single-predecessor forward `jcc`/`jmp` targets (also propagating proven zero values from `test r, r; je/jne`).
 fn redundantZeroAndCopyPass(
+    scratch: Allocator,
     items: []Inst,
     landing_pads: []u32,
-    tables: []const DecodedTable,
+    tables: []DecodedTable,
     incoming: []u32,
-) void {
+) Allocator.Error!void {
     recomputeIncoming(items, landing_pads, tables, incoming);
+    const entry = firstLive(items);
+    const pred_idx = try scratch.alloc(u32, items.len);
+    @memset(pred_idx, NONE);
+    var saved: ArrayListUnmanaged(StraightState) = .empty;
     var st: StraightState = .{};
+    var zero_test_reg: ?u4 = null;
+    var killed_target = false;
+    var prev_live: ?usize = null;
     for (items, 0..) |*it, i| {
         if (it.dead) continue;
-        if (incoming[i] != 0) st.reset();
+        if (incoming[i] != 0) {
+            const no_fallthrough = if (prev_live) |p| isUnconditionalTerm(&items[p]) else true;
+            if (i != entry and incoming[i] == 1 and no_fallthrough and pred_idx[i] != NONE) {
+                st = saved.items[pred_idx[i]];
+            } else {
+                st.reset();
+            }
+            zero_test_reg = null;
+        }
+        if (it.kind == .jcc) {
+            if (it.target_idx > i and
+                it.target_idx < items.len and
+                incoming[it.target_idx] == 1 and
+                pred_idx[it.target_idx] == NONE and
+                saved.items.len < max_rsp_snapshots)
+            {
+                var snap = st;
+                if (zero_test_reg) |r| {
+                    if (it.cc == 0x4) {
+                        snap.gpr_zero |= snap.eq_mask[r];
+                        snap.gpr_zext32 |= snap.eq_mask[r];
+                    }
+                }
+                pred_idx[it.target_idx] = @intCast(saved.items.len);
+                try saved.append(scratch, snap);
+            }
+            if (zero_test_reg) |r| {
+                if (it.cc == 0x5) {
+                    st.gpr_zero |= st.eq_mask[r];
+                    st.gpr_zext32 |= st.eq_mask[r];
+                }
+            }
+            prev_live = i;
+            continue;
+        }
+        if (it.kind == .jmp and it.ref_idx == NONE) {
+            if (it.target_idx > i and
+                it.target_idx < items.len and
+                incoming[it.target_idx] == 1 and
+                pred_idx[it.target_idx] == NONE and
+                saved.items.len < max_rsp_snapshots)
+            {
+                pred_idx[it.target_idx] = @intCast(saved.items.len);
+                try saved.append(scratch, st);
+            }
+            st.reset();
+            zero_test_reg = null;
+            prev_live = i;
+            continue;
+        }
         if (matchGprZero(it)) |z| {
             const bit: u16 = @as(u16, 1) << z.reg;
+            const next = nextLive(items, i);
             if (!it.pinned and
-                incoming[i] == 0 and
+                next < items.len and
                 (st.gpr_zero & bit) != 0 and
-                (!z.sets_flags or flagsDead(items, nextLive(items, i))))
+                (!z.sets_flags or flagsDead(items, next)))
             {
                 it.dead = true;
+                if (incoming[i] != 0) {
+                    if (incoming[i] == 1 and incoming[next] == 0 and pred_idx[next] == NONE) {
+                        pred_idx[next] = pred_idx[i];
+                    }
+                    incoming[next] +|= incoming[i];
+                    incoming[i] = 0;
+                    killed_target = true;
+                }
                 continue;
             }
             st.killGpr(z.reg);
             st.gpr_zero |= bit;
             st.gpr_zext32 |= bit;
+            if (z.sets_flags or (zero_test_reg != null and zero_test_reg.? == z.reg)) {
+                zero_test_reg = null;
+            }
+            prev_live = i;
             continue;
         }
         if (matchVecZero(it)) |z| {
             const bit: u16 = @as(u16, 1) << z.reg;
             const known = if (z.full_ymm) (st.ymm_zero & bit) != 0 else (st.xmm_zero & bit) != 0;
-            if (!it.pinned and incoming[i] == 0 and known) {
+            const next = nextLive(items, i);
+            if (!it.pinned and next < items.len and known) {
                 it.dead = true;
+                if (incoming[i] != 0) {
+                    if (incoming[i] == 1 and incoming[next] == 0 and pred_idx[next] == NONE) {
+                        pred_idx[next] = pred_idx[i];
+                    }
+                    incoming[next] +|= incoming[i];
+                    incoming[i] = 0;
+                    killed_target = true;
+                }
                 continue;
             }
             st.xmm_zero |= bit;
             if (z.full_ymm) st.ymm_zero |= bit;
+            prev_live = i;
             continue;
         }
         if (matchMov64(it)) |m| {
             const src_bit: u16 = @as(u16, 1) << m.src;
-            if (!it.pinned and incoming[i] == 0 and (st.eq_mask[m.dst] & src_bit) != 0) {
+            const next = nextLive(items, i);
+            if (!it.pinned and next < items.len and (st.eq_mask[m.dst] & src_bit) != 0) {
                 it.dead = true;
+                if (incoming[i] != 0) {
+                    if (incoming[i] == 1 and incoming[next] == 0 and pred_idx[next] == NONE) {
+                        pred_idx[next] = pred_idx[i];
+                    }
+                    incoming[next] +|= incoming[i];
+                    incoming[i] = 0;
+                    killed_target = true;
+                }
                 continue;
             }
             st.recordMove64(m.dst, m.src);
+            if (zero_test_reg != null and zero_test_reg.? == m.dst) zero_test_reg = null;
+            prev_live = i;
             continue;
         }
         if (matchMov32(it)) |m| {
             const bit: u16 = @as(u16, 1) << m.dst;
-            if (m.dst == m.src and !it.pinned and incoming[i] == 0 and (st.gpr_zext32 & bit) != 0) {
+            const next = nextLive(items, i);
+            if (m.dst == m.src and !it.pinned and next < items.len and (st.gpr_zext32 & bit) != 0) {
                 it.dead = true;
+                if (incoming[i] != 0) {
+                    if (incoming[i] == 1 and incoming[next] == 0 and pred_idx[next] == NONE) {
+                        pred_idx[next] = pred_idx[i];
+                    }
+                    incoming[next] +|= incoming[i];
+                    incoming[i] = 0;
+                    killed_target = true;
+                }
                 continue;
             }
             const src_zero = (st.gpr_zero & (@as(u16, 1) << m.src)) != 0;
             st.killGpr(m.dst);
             if (src_zero) st.gpr_zero |= bit;
             st.gpr_zext32 |= bit;
+            if (zero_test_reg != null and zero_test_reg.? == m.dst) zero_test_reg = null;
+            prev_live = i;
+            continue;
+        }
+        if (matchTestSelf(it)) |t| {
+            zero_test_reg = if (!t.width32 or (st.gpr_zext32 & (@as(u16, 1) << t.reg)) != 0) t.reg else null;
+            st.invalidateStep(it);
+            prev_live = i;
             continue;
         }
         const zext_dst = writesZeroExt32(it);
+        if (it.kind != .normal or isBlockBoundary(it) or modifiesFlags(it)) {
+            zero_test_reg = null;
+        } else if (zero_test_reg) |r| {
+            if (it.step.rd == r or it.step.rd2 == r) zero_test_reg = null;
+        }
         st.invalidateStep(it);
         if (zext_dst) |r| st.gpr_zext32 |= @as(u16, 1) << r;
+        prev_live = i;
+    }
+    if (killed_target) {
+        // Resolve every branch/landing/jump-table target that landed on a deleted instruction in O(n).
+        var cur: u32 = NONE;
+        var k = items.len;
+        while (k > 0) {
+            k -= 1;
+            if (!items[k].dead) cur = @intCast(k);
+            pred_idx[k] = cur;
+        }
+        for (items) |*it| {
+            if (!it.dead and (it.kind == .jmp or it.kind == .jcc) and it.target_idx < items.len) {
+                assert(pred_idx[it.target_idx] != NONE);
+                it.target_idx = pred_idx[it.target_idx];
+            }
+        }
+        for (landing_pads) |*pad| {
+            if (pad.* < items.len) {
+                assert(pred_idx[pad.*] != NONE);
+                pad.* = pred_idx[pad.*];
+            }
+        }
+        for (tables) |*tbl| {
+            for (tbl.targets) |*t| {
+                if (t.* < items.len) {
+                    assert(pred_idx[t.*] != NONE);
+                    t.* = pred_idx[t.*];
+                }
+            }
+        }
     }
 }
 
@@ -4668,7 +4813,7 @@ pub fn optimize(
     instructionPass(items, landing_pads, tables, incoming, cpu, rounding);
     try rspStoreForwardPass(scratch, items, landing_pads, tables, incoming);
     try deadSpillStorePass(scratch, items, landing_pads, tables, incoming, patches.spill_start, patches.spill_end);
-    redundantZeroAndCopyPass(items, landing_pads, tables, incoming);
+    try redundantZeroAndCopyPass(scratch, items, landing_pads, tables, incoming);
     deadMovePass(items, landing_pads, tables, incoming, patches.win);
     combineLeaPass(items, landing_pads, tables, incoming);
     foldLeaAndSpillLoadPass(items, landing_pads, tables, incoming, patches.win);
@@ -9508,5 +9653,229 @@ test "x86 peephole folds shl+add, lea+add, and mov+lea chains into indexed lea a
         const before_s = try arena.allocator().dupe(u8, self_add.items);
         try optimize(arena.allocator(), a, &self_add, .{}, .strict, .{ .win = false });
         try testing.expectEqualSlices(u8, before_s, self_add.items);
+    }
+}
+
+test "x86 peephole redundantZeroAndCopyPass propagates across single-pred forward branches and test zero" {
+    const a = testing.allocator;
+    var arena = heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    // 1. Single-predecessor forward `jae` target drops redundant `xor ebx, ebx` and redirects branch.
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.xorReg32(&c, a, .rbx, .rbx);
+        try x86.enc.cmpReg64(&c, a, .rbx, .rsi);
+        try x86.enc.jccRel32(&c, a, .ae, 0);
+        const j_end = c.items.len;
+        try x86.enc.movReg64(&c, a, .rax, .rsi);
+        try x86.enc.ret(&c, a);
+        try image.patch(&c, j_end, @intCast(c.items.len));
+        try x86.enc.xorReg32(&c, a, .rbx, .rbx);
+        try x86.enc.movReg64(&c, a, .rax, .rbx);
+        try x86.enc.ret(&c, a);
+
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.xorReg32(&w, a, .rbx, .rbx);
+        try x86.enc.cmpReg64(&w, a, .rbx, .rsi);
+        try x86.enc.jccRel8(&w, a, .ae, 4);
+        try x86.enc.movReg64(&w, a, .rax, .rsi);
+        try x86.enc.ret(&w, a);
+        try x86.enc.movReg64(&w, a, .rax, .rbx);
+        try x86.enc.ret(&w, a);
+
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+    }
+
+    // 2. `test rdi, rdi; je L` proves `rdi == 0` at single-pred `L`, eliminating `xor edi, edi`.
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.testReg64(&c, a, .rdi, .rdi);
+        try x86.enc.jccRel32(&c, a, .e, 0);
+        const j_end = c.items.len;
+        try x86.enc.movReg64(&c, a, .rax, .rsi);
+        try x86.enc.ret(&c, a);
+        try image.patch(&c, j_end, @intCast(c.items.len));
+        try x86.enc.xorReg32(&c, a, .rdi, .rdi);
+        try x86.enc.movReg64(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.testReg64(&w, a, .rdi, .rdi);
+        try x86.enc.jccRel8(&w, a, .e, 4);
+        try x86.enc.movReg64(&w, a, .rax, .rsi);
+        try x86.enc.ret(&w, a);
+        try x86.enc.movReg64(&w, a, .rax, .rdi);
+        try x86.enc.ret(&w, a);
+
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+    }
+
+    // 3. `test rdi, rdi; jne L` proves `rdi == 0` on fallthrough, eliminating `xor edi, edi`.
+    {
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.testReg64(&c, a, .rdi, .rdi);
+        try x86.enc.jccRel32(&c, a, .ne, 0);
+        const j_end = c.items.len;
+        try x86.enc.xorReg32(&c, a, .rdi, .rdi);
+        try x86.enc.movReg64(&c, a, .rax, .rdi);
+        try x86.enc.ret(&c, a);
+        try image.patch(&c, j_end, @intCast(c.items.len));
+        try x86.enc.movReg64(&c, a, .rax, .rsi);
+        try x86.enc.ret(&c, a);
+
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.testReg64(&w, a, .rdi, .rdi);
+        try x86.enc.jccRel8(&w, a, .ne, 4);
+        try x86.enc.movReg64(&w, a, .rax, .rdi);
+        try x86.enc.ret(&w, a);
+        try x86.enc.movReg64(&w, a, .rax, .rsi);
+        try x86.enc.ret(&w, a);
+
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+    }
+
+    // 4. Negative controls: `test edi, edi; je L` on non-zext32 `rdi` must keep `xor edi, edi`;
+    //    multi-predecessor merge `L` (fallthrough + taken `jae`) must keep `xor ebx, ebx`.
+    {
+        var w32: ArrayListUnmanaged(u8) = .empty;
+        defer w32.deinit(a);
+        try x86.enc.testReg32(&w32, a, .rdi, .rdi);
+        try x86.enc.jccRel8(&w32, a, .e, 4);
+        try x86.enc.movReg64(&w32, a, .rax, .rsi);
+        try x86.enc.ret(&w32, a);
+        try x86.enc.xorReg32(&w32, a, .rdi, .rdi);
+        try x86.enc.movReg64(&w32, a, .rax, .rdi);
+        try x86.enc.ret(&w32, a);
+        const before_w32 = try arena.allocator().dupe(u8, w32.items);
+        try optimize(arena.allocator(), a, &w32, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, before_w32, w32.items);
+
+        var merge: ArrayListUnmanaged(u8) = .empty;
+        defer merge.deinit(a);
+        try x86.enc.xorReg32(&merge, a, .rbx, .rbx);
+        try x86.enc.cmpReg64(&merge, a, .rbx, .rsi);
+        try x86.enc.jccRel8(&merge, a, .ae, 3);
+        try x86.enc.movReg64(&merge, a, .rbx, .rsi);
+        try x86.enc.xorReg32(&merge, a, .rbx, .rbx);
+        try x86.enc.movReg64(&merge, a, .rax, .rbx);
+        try x86.enc.ret(&merge, a);
+        const before_m = try arena.allocator().dupe(u8, merge.items);
+        try optimize(arena.allocator(), a, &merge, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, before_m, merge.items);
+
+        // Live flags after redundant `xor` (`sete al`) must keep `xor`.
+        var live_xor_flags: ArrayListUnmanaged(u8) = .empty;
+        defer live_xor_flags.deinit(a);
+        try x86.enc.xorReg32(&live_xor_flags, a, .rbx, .rbx);
+        try x86.enc.cmpReg64(&live_xor_flags, a, .rdi, .rsi);
+        try x86.enc.jccRel8(&live_xor_flags, a, .ae, 4);
+        try x86.enc.movReg64(&live_xor_flags, a, .rax, .rsi);
+        try x86.enc.ret(&live_xor_flags, a);
+        try x86.enc.xorReg32(&live_xor_flags, a, .rbx, .rbx);
+        try x86.enc.setccReg(&live_xor_flags, a, .e, .rax);
+        try x86.enc.ret(&live_xor_flags, a);
+        const before_lf = try arena.allocator().dupe(u8, live_xor_flags.items);
+        try optimize(arena.allocator(), a, &live_xor_flags, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, before_lf, live_xor_flags.items);
+
+        // Intervening flag clobber (`add rsi, 1`) between `test rdi, rdi` and `je` must block zero propagation.
+        var clobber_flags: ArrayListUnmanaged(u8) = .empty;
+        defer clobber_flags.deinit(a);
+        try x86.enc.testReg64(&clobber_flags, a, .rdi, .rdi);
+        try x86.enc.addImm64(&clobber_flags, a, .rsi, 1);
+        try x86.enc.jccRel8(&clobber_flags, a, .e, 4);
+        try x86.enc.movReg64(&clobber_flags, a, .rax, .rsi);
+        try x86.enc.ret(&clobber_flags, a);
+        try x86.enc.xorReg32(&clobber_flags, a, .rdi, .rdi);
+        try x86.enc.movReg64(&clobber_flags, a, .rax, .rdi);
+        try x86.enc.ret(&clobber_flags, a);
+        const before_cf = try arena.allocator().dupe(u8, clobber_flags.items);
+        try optimize(arena.allocator(), a, &clobber_flags, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, before_cf, clobber_flags.items);
+
+        // Intervening tested-reg clobber (`mov rdi, rsi`) between `test rdi, rdi` and `je` must block propagation.
+        var clobber_reg: ArrayListUnmanaged(u8) = .empty;
+        defer clobber_reg.deinit(a);
+        try x86.enc.testReg64(&clobber_reg, a, .rdi, .rdi);
+        try x86.enc.movReg64(&clobber_reg, a, .rdi, .rsi);
+        try x86.enc.jccRel8(&clobber_reg, a, .e, 4);
+        try x86.enc.movReg64(&clobber_reg, a, .rax, .rsi);
+        try x86.enc.ret(&clobber_reg, a);
+        try x86.enc.xorReg32(&clobber_reg, a, .rdi, .rdi);
+        try x86.enc.movReg64(&clobber_reg, a, .rax, .rdi);
+        try x86.enc.ret(&clobber_reg, a);
+        const before_cr = try arena.allocator().dupe(u8, clobber_reg.items);
+        try optimize(arena.allocator(), a, &clobber_reg, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, before_cr, clobber_reg.items);
+    }
+
+    // 5. Forward `jmp` snapshot + consecutive target eliminations (exercises `pred_idx` transfer) +
+    //    positive zero-extended `test r32` + `eq_mask` alias propagation across `je`.
+    {
+        // Forward `jmp` (preserved past `controlFlow` by `add rsi, 1`) to single-pred block with TWO
+        // consecutive redundant writes (`xor ebx, ebx; xor ecx, ecx`), asserting exact redirected `jmp`.
+        var c: ArrayListUnmanaged(u8) = .empty;
+        defer c.deinit(a);
+        try x86.enc.xorReg32(&c, a, .rbx, .rbx);
+        try x86.enc.xorReg32(&c, a, .rcx, .rcx);
+        try x86.enc.cmpReg64(&c, a, .rdi, .rsi);
+        try x86.enc.jccRel32(&c, a, .e, 0);
+        const je_end = c.items.len;
+        try x86.enc.addImm64(&c, a, .rsi, 1);
+        try x86.enc.jmpRel32(&c, a, 0);
+        const jmp_end = c.items.len;
+        try image.patch(&c, je_end, @intCast(c.items.len));
+        try x86.enc.movReg64(&c, a, .rax, .rsi);
+        try x86.enc.ret(&c, a);
+        try image.patch(&c, jmp_end, @intCast(c.items.len));
+        try x86.enc.xorReg32(&c, a, .rbx, .rbx);
+        try x86.enc.xorReg32(&c, a, .rcx, .rcx);
+        try x86.enc.movReg64(&c, a, .rax, .rbx);
+        try x86.enc.addReg64(&c, a, .rax, .rcx);
+        try x86.enc.ret(&c, a);
+
+        var w: ArrayListUnmanaged(u8) = .empty;
+        defer w.deinit(a);
+        try x86.enc.xorReg32(&w, a, .rbx, .rbx);
+        try x86.enc.xorReg32(&w, a, .rcx, .rcx);
+        try x86.enc.cmpReg64(&w, a, .rdi, .rsi);
+        try x86.enc.jccRel8(&w, a, .e, 6);
+        try x86.enc.addImm64(&w, a, .rsi, 1);
+        try x86.enc.jmpRel8(&w, a, 4);
+        try x86.enc.movReg64(&w, a, .rax, .rsi);
+        try x86.enc.ret(&w, a);
+        try x86.enc.leaIndexed64(&w, a, .rax, .rbx, .rcx, .x1, 0);
+        try x86.enc.ret(&w, a);
+
+        try optimize(arena.allocator(), a, &c, .{}, .strict, .{ .win = false });
+        try testing.expectEqualSlices(u8, w.items, c.items);
+
+        // Positive zero-extended `test edi, edi` (after `mov edi, esi`) + `eq_mask` alias `mov rdx, rdi`.
+        var z32: ArrayListUnmanaged(u8) = .empty;
+        defer z32.deinit(a);
+        try x86.enc.movReg32(&z32, a, .rdi, .rsi);
+        try x86.enc.movReg64(&z32, a, .rdx, .rdi);
+        try x86.enc.testReg32(&z32, a, .rdi, .rdi);
+        try x86.enc.jccRel32(&z32, a, .e, 0);
+        const jz_end = z32.items.len;
+        try x86.enc.movReg64(&z32, a, .rax, .rsi);
+        try x86.enc.ret(&z32, a);
+        try image.patch(&z32, jz_end, @intCast(z32.items.len));
+        try x86.enc.xorReg32(&z32, a, .rdx, .rdx);
+        try x86.enc.movReg64(&z32, a, .rax, .rdx);
+        try x86.enc.ret(&z32, a);
+
+        try optimize(arena.allocator(), a, &z32, .{}, .strict, .{ .win = false });
+        try testing.expectEqual(@as(usize, 0), mem.count(u8, z32.items, "\x31\xd2"));
     }
 }
