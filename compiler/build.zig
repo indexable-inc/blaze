@@ -166,9 +166,10 @@ fn buildBlaze(b: *Build) void {
         tools.dependOn(&b.addInstallArtifact(ladder, .{}).step);
         _ = usable.addCopyFile(worker.getEmittedBin(), worker.out_filename);
         const fixture = b.step("host-fixture", "Install the command shim and macro library for dev host");
-        for ([_]*Build.Step.Compile{ worker, shim }) |tool| {
+        const run_macros = b.step("host-macros", "Install the worker and the library that macro programs open");
+        for ([_]*Build.Step.Compile{ worker, shim }, [_]*Build.Step{ run_macros, fixture }) |tool, step| {
             const put = b.addInstallArtifact(tool, .{});
-            if (tool == shim) fixture.dependOn(&put.step);
+            step.dependOn(&put.step);
             tools.dependOn(&put.step);
             user_step.dependOn(&put.step);
         }
@@ -215,8 +216,9 @@ fn buildBlaze(b: *Build) void {
         fixture.dependOn(&beside.step);
         tools.dependOn(&beside.step);
         user_step.dependOn(&beside.step);
-        // A changed bridge needs a new library but no script again, so a score brings its own.
-        score_step.dependOn(&beside.step);
+        run_macros.dependOn(&beside.step);
+        // A changed bridge needs a new library or worker but no script again, so a score brings its own.
+        score_step.dependOn(run_macros);
         // Loaded into each script, so it holds nothing but its own few functions.
         const parents = b.addLibrary(.{
             .name = "blaze-host-parents",
@@ -230,7 +232,6 @@ fn buildBlaze(b: *Build) void {
         const loaded = b.addInstallArtifact(parents, .{ .dest_dir = .{ .override = .bin } });
         tools.dependOn(&loaded.step);
         user_step.dependOn(&loaded.step);
-        b.step("host-macros", "Install the library that macro programs open").dependOn(&beside.step);
     }
 
     try_.addPassthruArgs();
@@ -507,6 +508,17 @@ fn claim(step: *Build.Step.Compile, gigabytes: u64) void {
         step.step.max_rss = gigabytes * 1000 * 1000 * 1000;
 }
 
+/// The files of the compiler that the maintainer's tools use too.
+fn addShared(b: *Build, tools: *Build.Module) void {
+    for ([_][2][]const u8{
+        .{ "rust_lexer", "src/dev_lexer.zig" },
+        .{ "sample_report", "src/project/sample_report.zig" },
+        .{ "host_bounds", "src/rust/host/bounds.zig" },
+    }) |file| {
+        tools.addImport(file[0], b.createModule(.{ .root_source_file = b.path(file[1]) }));
+    }
+}
+
 /// The maintainer's tools, in compiler/tools/bin of the checkout. `users` bring them along, so that a new checkout has
 /// them after its first build. Returns the step that runs their tests.
 fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) *Build.Step {
@@ -517,14 +529,7 @@ fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) 
         .optimize = .safe,
         .link_libc = true,
     });
-    host.addImport(
-        "rust_lexer",
-        b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = b.graph.host }),
-    );
-    host.addImport(
-        "sample_report",
-        b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = b.graph.host }),
-    );
+    addShared(b, host);
     const exe = b.addExecutable(.{ .name = "dev", .root_module = host });
     const put = b.addUpdateSourceFiles();
     const windows = b.graph.host.result.os.tag == .windows;
@@ -549,14 +554,7 @@ fn devTool(b: *Build, target: Build.ResolvedTarget, users: []const *Build.Step) 
     if (!windows) for (users) |user| user.dependOn(&put.step);
     const tests = b.addRunArtifact(b.addTest(.{ .name = "dev", .root_module = host }));
     const there = b.createModule(.{ .root_source_file = root, .target = target, .link_libc = true });
-    there.addImport(
-        "rust_lexer",
-        b.createModule(.{ .root_source_file = b.path("src/dev_lexer.zig"), .target = target }),
-    );
-    there.addImport(
-        "sample_report",
-        b.createModule(.{ .root_source_file = b.path("src/project/sample_report.zig"), .target = target }),
-    );
+    addShared(b, there);
     tests.step.dependOn(&b.addExecutable(.{ .name = "dev", .root_module = there }).step);
     const rules = b.addRunArtifact(exe);
     rules.addPrefixedDirectoryArg("--root=", b.path(".."));

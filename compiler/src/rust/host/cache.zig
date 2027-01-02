@@ -1143,6 +1143,19 @@ pub const Cache = struct {
         return error.MissingSystemLibrary;
     }
 
+    /// For replay tests, record the same inputs, output tree and executable grants as a live run.
+    pub fn seedTranscript(self: *Cache, a: A, image: Image, stdout: S) !Digest {
+        const id = try self.keyOf(a, image, &.{});
+        const record: Transcript = .{
+            .generated = try self.made(a, image, image.runtime.out_dir),
+            .exec = try self.execState(a, image),
+            .stdout = stdout,
+            .stderr = "",
+        };
+        try record.publish(self.store.?, self.runner.io, id);
+        return id;
+    }
+
     /// `key`, with the grants of `image`.
     fn keyOf(self: *Cache, a: A, image: Image, without: []const S) !Digest {
         const reads = self.runner.reads;
@@ -1299,13 +1312,17 @@ pub const Cache = struct {
     /// first where the key needs what macros gave. `supply.refused` decides whether a failed script ends the run. When
     /// it returns, that script and everything that needs its output stay null.
     pub fn collect(self: *Cache, a: A, units: []const Unit, targets: []const bool, supply: anytype) !Collected {
+        return self.collectRequired(a, units, try required(a, units, targets), supply);
+    }
+
+    /// `need` is the result of `required` for these units, including scripts of build dependencies.
+    pub fn collectRequired(self: *Cache, a: A, units: []const Unit, need: []const bool, supply: anytype) !Collected {
         // A miss in the replay pass starts another pass over the entire plan.
         if (self.script_inputs) |report| {
             report.runs.clearRetainingCapacity();
             report.watches.clearRetainingCapacity();
         }
         if (self.reruns) |r| r.script_inputs = self.script_inputs;
-        const need = try required(a, units, targets);
         const outputs = try a.alloc(?host.Output, units.len);
         const metadata = try a.alloc(?[]const Env, units.len);
         @memset(outputs, null);

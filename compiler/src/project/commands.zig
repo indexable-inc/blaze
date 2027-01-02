@@ -915,6 +915,24 @@ fn notDone(a: A, w: *Io.Writer, what: S, dir: S, err: anyerror) !void {
                 try @import("../rust/host/mod.zig").images.Parts.compiler(a, try userHome()),
             },
         ),
+        error.MissingMacroFiles,
+        error.MissingMacroLibrary,
+        error.MissingMacroWorker,
+        error.MacroLibraryOfAnotherBridge,
+        error.MacroWorkerOfAnotherBlaze,
+        error.MissingScriptTools,
+        => try w.print(
+            "{t}: install the matching {s} beside blaze. In compiler/ run `zig build {s}`. " ++
+                "For `dev fast blaze`, add `--prefix-exe-dir \"$PWD/.zig-cache/fast\"`\n",
+            .{
+                err,
+                if (err == error.MissingScriptTools) "build script tools" else "macro library and worker",
+                if (err == error.MissingScriptTools) "host-scripts" else "host-macros",
+            },
+        ),
+        error.NoPinnedZig => try w.writeAll(
+            "NoPinnedZig: a build script or a macro crate has to be made, and blaze has no Zig for this platform\n",
+        ),
         else => try w.print("{t}\n", .{err}),
     }
 }

@@ -27,8 +27,17 @@ Memory,
 processes and processor time count the script with every process it started, and all of them end with it. The
 supervisor knows them by a name in their profile, which nothing can leave (`ours` in `worker.c`); a process group can
 be left. It samples, so processor time misses a process that lives under 2 ms. The driver gives every limit (`Limits`), and
-no key holds one: a run that met one is reported with its name and size and never stored. Processor time bounds the script's work. Seconds in which neither it
-nor a tool works end one that sleeps for ever, so a loaded machine refuses nothing.
+no key holds one. A run that reaches a limit reports its name and size and is never stored. The worker adds up idle
+time, including intervals when a busy machine gives the program little processor time. It ends the run when idle
+time reaches `Limits.wall_s` or total elapsed time reaches `Limits.all_s`.
+
+Before a run starts, its worker waits up to a minute for the smallest of the run's memory limit,
+`Limits.awaited_bytes_max` and an eighth of the machine. Other programs get a reserve of up to 4 GiB, also capped
+at an eighth of the machine. Together the two shares take at most a quarter of the machine (`Limits.bounds`).
+If that is not ready within the minute, the run is refused with `HostMachineBusy`. While it runs, the worker keeps
+measuring it. Past its limit it ends with `HostMemoryExceeded`. Past what it waited for, it ends with `HostMachineBusy`
+once nothing is ready beside the reserve. Tools that start together do not see what the others will take, so together
+they can use the reserve up.
 
 Only use these workers with compiler fixtures pending platform validation.
 On Windows nothing here runs yet: `Runner` says `UnsupportedHostProgram`. `windows_box.zig` confines what `blaze run` and
@@ -168,7 +177,7 @@ The C toolchain: the driver checks the command (`native_tool.zig`) and runs the 
 - a list of dependencies (`-MD`, `-M`) leaves out the system headers, as `-MMD` does: the script cannot read them
 - it reads what the script reads and Zig's library, and writes OUT_DIR and a cache
   that is deleted with the script. No network, and no program but itself.
-- it has its own limits (`Limits.tool` in `mod.zig`).
+- it has its own limits (`Limits.tool` in `bounds.zig`).
 - On Linux the broker runs the two jobs of `cc -c file.S -o file.o` separately under the same confinement.
   The preprocessor writes dependencies for the object and assembly in the tool cache. The assembler runs only
   after success. Clang then needs no child processes. The installed archive test covers both Linux targets.
@@ -245,10 +254,20 @@ runs confined and opens one library, our bridge server (`src/macro_host_main.zig
 A macro reads the manifest first and, if that fails, the package that calls it and its build output, nothing else.
 On macOS `macro_parents.c` then answers `realpath` as `parents.c` does for scripts, and a panic names the path that was refused.
 The program only opens the library, so a change of how macros run compiles none of them again.
-`bridge-<hash of the bridge's text>` in the store names the library that this checkout uses. The scheme does not
-have that text, so a checkout with a changed bridge finds all outputs. If its library is not there, a reader takes
-`libblaze-macro-host.dylib` from its own directory (`zig build host-macros` puts it there; `ladder-score` does too).
-`MissingMacroLibrary`: it is not there either. `MacroLibraryOfAnotherBridge`: it is from an older build.
+`bridge-<hash>` in the store names a library and a worker, with which each checkout of that hash runs macros. The hash
+is of the bridge's text and of what a worker reads (`protocol` in `bounds.zig`). The scheme has neither, so a checkout
+that changes one finds all outputs of a populated corpus. If either file is missing, a reader brings
+`blaze-host-worker` and the library from its own directory. The library is `libblaze-macro-host.so` on Linux
+and `libblaze-macro-host.dylib` on macOS. Both `zig build host-macros` and `ladder-score` put them in `zig-out/bin`.
+For `dev fast blaze`, run `zig build host-macros --prefix-exe-dir "$PWD/.zig-cache/fast"` in `compiler/`.
+For a custom output, use the absolute path of its directory. Use the `host-scripts` step for the complete tool set.
+`MissingMacroLibrary`, `MissingMacroWorker`: that file is not in its directory. `MacroLibraryOfAnotherBridge`,
+`MacroWorkerOfAnotherBlaze`: that file is there, but it is from an older build. A script that runs gets this worker too.
+If the one among the tools is another, the next command installs an ordinary store again, whose scripts then run again
+once. A populated corpus keeps its tools until a script has to run. Then the new ones are installed beside them, and the
+scripts of that plan run again. While Zig is missing, both are read as they are, unless one is broken.
+`MissingScriptTools`: a script or a macro crate has to be made, but not all tools for it are beside `blaze`, nor in the
+store. `ladder --scripts` takes only those beside it. `NoPinnedZig`: blaze has no Zig for this platform.
 A script's key has the digest of what its macros gave (`Cache.asks`, `Cache.with`), not of the library that ran them:
 the same answers start no script. `HOST/<asks>/answers` holds that digest. `asks` has `macros.answers`, not the
 library: raise it when the library could have given a wrong answer.

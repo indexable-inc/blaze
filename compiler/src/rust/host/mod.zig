@@ -12,7 +12,10 @@ const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
 const S = []const u8;
 const A = std.mem.Allocator;
+const Limits = @import("bounds.zig").Limits;
+const Status = @import("bounds.zig").Status;
 const cache = @import("cache.zig");
+const memory = @import("../../fast/memory.zig");
 const Io = std.Io;
 const fmt = std.fmt;
 const fs = std.fs;
@@ -70,81 +73,6 @@ pub const Program = union(enum) {
         return switch (self) {
             .script => |tools| if (tools != null) .builder else .program,
             .macro_library => .macros,
-        };
-    }
-};
-
-/// What one run may use. No answer depends on them, and none of a run that met one is stored: so they are in no key.
-pub const Limits = struct {
-    /// Seconds of the processor, of a program and of each that it starts.
-    cpu: u64,
-    /// Bytes of one written file.
-    file: u64 = 64 << 20,
-    /// Seconds in which neither the program nor a tool worked, and seconds of the clock in all. They only end a run
-    /// that waits for ever: on a loaded Mac, a build with 30 s of work took more than 180.
-    wall: u64,
-    all: u64,
-    /// Resident bytes. The worker waits until the Mac has as many.
-    memory: u64 = 1 << 30,
-    /// Living processes of the run.
-    processes: u64 = default_processes,
-
-    /// Default, `+tools` builder, and maximum process limits accepted by the workers.
-    pub const default_processes: u64 = 16;
-    pub const builder_processes: u64 = 64;
-    pub const max_processes: u64 = 1024;
-
-    comptime {
-        assert(default_processes > 0);
-        assert(default_processes <= builder_processes);
-        assert(builder_processes <= max_processes);
-    }
-
-    pub const library: Limits = .{ .cpu = 5, .wall = 5, .all = 900, .memory = 256 << 20 };
-    /// Generators such as those of cranelift need tens of seconds of the processor, and a script that builds a compiler
-    /// from C++ waits for its tools for half an hour. One that parses a large crate with syn took 622 MiB.
-    pub const program: Limits = .{ .cpu = 120, .wall = 180, .all = 3600 };
-    /// A program with tools may build a library and run its tests: libsodium had passed 54 of its 77 after 120 s.
-    /// Parallel builds (`NUM_JOBS` up to 8) may run a build driver, subshells, and tool shims concurrently.
-    pub const builder: Limits = .{ .cpu = 600, .wall = 180, .all = 3600, .processes = builder_processes };
-    /// wasm_bindgen takes 231 MB for web-sys as leptos has it, the most of the crates that were measured.
-    pub const macros: Limits = .{ .cpu = 120, .wall = 180, .all = 3600, .memory = 512 << 20 };
-    /// Has room for one large source file, and for Zig's parallel C/C++ runtime compiles on many-core machines.
-    pub const tool: Limits = .{
-        .cpu = 600,
-        .file = 1 << 30,
-        .wall = 600,
-        .all = 600,
-        .memory = 4 << 30,
-        .processes = 256,
-    };
-
-    /// The worker's first argument.
-    pub fn text(l: Limits, a: A) !S {
-        assert(l.processes > 0);
-        assert(l.processes <= max_processes);
-        return fmt.allocPrint(a, "{d},{d},{d},{d},{d},{d}", .{
-            l.cpu,                     l.file,   l.wall * std.time.ns_per_s,
-            l.all * std.time.ns_per_s, l.memory, l.processes,
-        });
-    }
-
-    /// The limit that ended a run, with its size. Null when none did.
-    pub fn met(l: Limits, a: A, term: process.Child.Term) !?S {
-        return switch (term) {
-            .exited => |code| switch (code) {
-                73 => try fmt.allocPrint(a, "the limit of {d} s without work, or {d} s of the clock", .{
-                    l.wall,
-                    l.all,
-                }),
-                74 => try fmt.allocPrint(a, "the limit of {d} MiB of memory", .{l.memory >> 20}),
-                75 => "this machine had no room for more processes or memory",
-                76 => try fmt.allocPrint(a, "the limit of {d} processes", .{l.processes}),
-                78 => try fmt.allocPrint(a, "the limit of {d} s of the processor", .{l.cpu}),
-                79 => try fmt.allocPrint(a, "the limit of {d} MiB for one file", .{l.file >> 20}),
-                else => null,
-            },
-            else => null,
         };
     }
 };
@@ -335,6 +263,11 @@ pub const Runner = struct {
         self.missing = &.{};
         var args: ArrayList(S) = .empty;
         const limits = self.limits orelse if (self.program) |p| p.defaults() else Limits.library;
+        const all_bytes = memory.total(self.io) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return error.HostSupervisorFailed,
+        };
+        const bounds = limits.bounds(all_bytes);
         for ([_]S{ self.worker, image, source, out }, 0..) |path, i| {
             self.diagnostic = path;
             if (path.len < 2 or !fs.path.isAbsolute(path) or mem.findScalar(u8, path, 0) != null) {
@@ -343,7 +276,7 @@ pub const Runner = struct {
             const real = try Io.Dir.cwd().realPathFileAlloc(self.io, path, a);
             if (!mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
             try args.append(a, path);
-            if (i == 0) try args.append(a, try limits.text(a));
+            if (i == 0) try args.append(a, try bounds.text(a));
         }
         var broker: ?tool_broker.Broker = null;
         defer if (broker) |*b| b.deinit();
@@ -368,6 +301,7 @@ pub const Runner = struct {
                         .reads = try mergeReads(a, self.reads, self.exec_reads),
                         .env = env,
                         .probes = self.probes,
+                        .tool_bounds = Limits.tool.bounds(all_bytes),
                     });
                 },
             }
@@ -438,7 +372,7 @@ pub const Runner = struct {
             .exited => |code| try fmt.allocPrint(a, "it said nothing and ended with status {d}", .{code}),
             else => "",
         };
-        if (try limits.met(a, result.term)) |limit| self.diagnostic = limit;
+        if (try bounds.met(a, result.term)) |limit| self.diagnostic = limit;
         ended(result.term) catch |err| {
             if (err == error.HostGuestFailed) try self.lacks(a);
             return err;
@@ -449,21 +383,20 @@ pub const Runner = struct {
 
     /// What the worker's status says about the guest.
     pub fn ended(term: process.Child.Term) !void {
-        switch (term) {
-            .exited => |code| switch (code) {
-                0 => {},
-                67 => return error.HostConfinementUnavailable,
-                71 => return error.HostSupervisorFailed,
-                73, 78 => return error.HostTimeExceeded,
-                74 => return error.HostMemoryExceeded,
-                // Other work on this machine left no room for the guest's probes. A later run can succeed.
-                75 => return error.HostMachineBusy,
-                76 => return error.HostProcessesExceeded,
-                77 => return error.HostToolKilled,
-                79 => return error.HostFileSizeExceeded,
-                else => return error.HostGuestFailed,
-            },
-            else => return error.HostSupervisorFailed,
+        switch (Status.of(term) orelse return error.HostGuestFailed) {
+            .done => {},
+            .confinement => return error.HostConfinementUnavailable,
+            .supervisor => return error.HostSupervisorFailed,
+            .clock, .processor => return error.HostTimeExceeded,
+            .memory => return error.HostMemoryExceeded,
+            // This machine had no room for the guest's probes, did not have the memory ready within a minute, had no
+            // more once the guest held what it waited for, or killed a guest that is no tool, as a system does that
+            // runs out of memory. A later run can succeed, unless the machine is too small for it.
+            .busy => return error.HostMachineBusy,
+            .processes => return error.HostProcessesExceeded,
+            .tool_killed => return error.HostToolKilled,
+            .file_size => return error.HostFileSizeExceeded,
+            .arguments, .preparation, .directory, .variable, .image, .entry, .failed => return error.HostGuestFailed,
         }
     }
 };
@@ -649,33 +582,6 @@ test "rust.host runner emits executable dependency grants only with tools and va
     try t.expectError(error.OverlappingHostPaths, runner.appendGrants(a, &with_tools, out, home, true));
 }
 
-test "rust.host limits format and report their process cap" {
-    const t = std.testing;
-    var arena = heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    try t.expectEqualStrings(
-        "120,67108864,180000000000,3600000000000,1073741824,16",
-        try Limits.program.text(a),
-    );
-    try t.expectEqualStrings(
-        "600,67108864,180000000000,3600000000000,1073741824,64",
-        try Limits.builder.text(a),
-    );
-    try t.expectEqualStrings(
-        "600,1073741824,600000000000,600000000000,4294967296,256",
-        try Limits.tool.text(a),
-    );
-    try t.expectEqualStrings("the limit of 16 processes", (try Limits.program.met(a, .{ .exited = 76 })).?);
-    try t.expectEqualStrings("the limit of 64 processes", (try Limits.builder.met(a, .{ .exited = 76 })).?);
-    try t.expectEqualStrings("the limit of 256 processes", (try Limits.tool.met(a, .{ .exited = 76 })).?);
-    if (builtin.os.tag == .linux) {
-        const tree = @import("linux_tree.zig");
-        try t.expectEqual(@as(u64, tree.most), Limits.default_processes);
-        try t.expectEqual(@as(u64, tree.max), Limits.max_processes);
-    }
-}
-
 test "rust.host confined home creates fresh cache directory, clears stale state, and cleans up" {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
@@ -704,20 +610,87 @@ test "rust.host confined home creates fresh cache directory, clears stale state,
     try t.expectEqual(@as(?Io.Dir.Entry, null), try it.next(t.io));
 }
 
+test "rust.host a worker reports its protocol when it cannot read the limits" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const worker = try tool_broker.builtWorker(a);
+    const ran = try process.run(a, t.io, .{ .argv = &.{ worker, "1,2", "/image", "/source", "/out" } });
+    try t.expectEqual(Status.arguments, Status.of(ran.term));
+    try t.expect(mem.endsWith(u8, ran.stderr, @import("bounds.zig").protocol));
+}
+
+test "rust.host a worker accepts every advertised option before trying to start an empty image" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    if (builtin.os.tag == .linux and !@import("linux_rules.zig").supported()) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const worker = try tool_broker.builtWorker(a);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]S{ "src", "out", "home", "shims", "private/ask", "dep", "cache" }) |dir| {
+        try tmp.dir.createDirPath(t.io, dir);
+    }
+    for ([_]S{ "image", "library", "cache/in" }) |file| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
+    }
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const wire = @import("bounds.zig");
+    const bounds: wire.Bounds = .{ .limits = .tool, .awaited_bytes = 0, .spare_bytes = 0 };
+    const src = try fs.path.join(a, &.{ root, "src" });
+    const image_path = try fs.path.join(a, &.{ root, "image" });
+    const prefix = [_]S{ worker, try bounds.text(a), image_path, src, try fs.path.join(a, &.{ root, "out" }) };
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for ([_][]const S{
+        &.{ "+exec", "+library", try fs.path.join(a, &.{ root, "library" }) },
+        &.{
+            "+exec",
+            "+tools",
+            try fs.path.join(a, &.{ root, "shims" }),
+            try fs.path.join(a, &.{ root, "private" }),
+            "+exec-read",
+            try fs.path.join(a, &.{ root, "dep" }),
+            "+home",
+            try fs.path.join(a, &.{ root, "home" }),
+        },
+        &.{
+            "+tool",
+            try fs.path.join(a, &.{ root, "cache" }),
+            src,
+            "+stdin",
+            try fs.path.join(a, &.{ root, "cache/in" }),
+            "--",
+        },
+    }) |profile| {
+        const args = try mem.concat(a, S, &.{ &prefix, profile });
+        const ran = try process.run(a, t.io, .{ .argv = args });
+        if (builtin.os.tag == .macos) {
+            try t.expectEqual(Status.failed, Status.of(ran.term));
+            try t.expect(mem.startsWith(u8, ran.stderr, image_path));
+        } else {
+            try t.expectEqual(Status.image, Status.of(ran.term));
+        }
+        for (profile) |word| {
+            if (word[0] == '+') {
+                try seen.put(a, word, {});
+            }
+        }
+    }
+    try t.expectEqual(wire.options.len, seen.count());
+    for (wire.options) |option| try t.expect(seen.contains(option));
+}
+
 test "rust.host confined script sees writable per-run HOME and XDG_CACHE_HOME without polluting OUT_DIR" {
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const worker_path: S = blk: {
-        if (t.environ.getPosix("BLAZE_HOST_FIXTURE")) |root| {
-            const p = try fs.path.join(a, &.{ root, "worker" });
-            if (Io.Dir.cwd().access(t.io, p, .{})) |_| break :blk p else |_| {}
-        }
-        if (Io.Dir.cwd().realPathFileAlloc(t.io, "zig-out/bin/blaze-host-worker", a)) |p| break :blk p else |_| {}
-        return error.SkipZigTest;
-    };
+    const worker_path = try tool_broker.builtWorker(a);
     const zig_path: S = blk: {
         if (t.environ.getPosix("BLAZE_HOST_ZIG")) |z| break :blk z;
         if (t.environ.getPosix("HOME")) |h| {

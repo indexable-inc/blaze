@@ -63,6 +63,7 @@ comptime {
     _ = @import("fast/budget.zig");
     _ = @import("fast/chase_lev.zig");
     _ = @import("fast/general.zig");
+    _ = @import("fast/memory.zig");
     _ = @import("fast/meter.zig");
     _ = @import("fast/passing.zig");
     _ = @import("fast/shape.zig");
@@ -207,6 +208,7 @@ comptime {
     _ = @import("rust/generated_errors.zig");
     _ = @import("rust/host/apple_sdk.zig");
     _ = @import("rust/host/batch.zig");
+    _ = @import("rust/host/bounds.zig");
     _ = @import("rust/host/bridge.zig");
     _ = @import("rust/host/cache.zig");
     _ = @import("rust/host/causes.zig");

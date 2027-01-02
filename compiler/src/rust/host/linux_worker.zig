@@ -6,6 +6,10 @@ const elf = std.elf;
 const linux = std.os.linux;
 const rules = @import("linux_rules.zig");
 const answers = @import("linux_answers.zig");
+const Bounds = @import("bounds.zig").Bounds;
+const Limits = @import("bounds.zig").Limits;
+const Status = @import("bounds.zig").Status;
+const protocol = @import("bounds.zig").protocol;
 const Tree = linux_tree.Tree;
 const read = linux_tree.read;
 const A = std.mem.Allocator;
@@ -19,38 +23,9 @@ const mem = std.mem;
 const fs = std.fs;
 const testing = std.testing;
 const math = std.math;
+const debug = std.debug;
 const Z = [:0]const u8;
 const Fd = linux.fd_t;
-
-/// As in worker.c.
-pub const Status = enum(u8) {
-    done = 0,
-    arguments = 64,
-    preparation = 65,
-    directory = 66,
-    confinement = 67,
-    variable = 68,
-    image = 69,
-    entry = 70,
-    supervisor = 71,
-    failed = 72,
-    clock = 73,
-    memory = 74,
-    busy = 75,
-    processes = 76,
-    tool_killed = 77,
-    processor = 78,
-    file_size = 79,
-};
-
-pub const Limits = struct {
-    cpu: u64,
-    file: u64,
-    wall: u64,
-    all: u64,
-    memory: u64,
-    processes: u64 = linux_tree.most,
-};
 
 /// Only a script with tools reads these: libsodium aborts without them.
 pub const random = [_]rules.Grant{
@@ -60,7 +35,7 @@ pub const random = [_]rules.Grant{
 
 /// What to run, once everything about it is known.
 pub const Job = struct {
-    limits: Limits,
+    bounds: Bounds,
     grants: []const rules.Grant,
     known: []const S,
     cwd: Z,
@@ -87,7 +62,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const a = arena.allocator();
     const args = init.args.toSlice(a) catch return @backingInt(Status.preparation);
     const job = parse(a, args) catch |err| {
-        std.debug.print("{t}\n", .{err});
+        debug.print("{t}\n", .{err});
+        if (err == error.HostArguments) debug.print("{s}", .{protocol});
         return @backingInt(switch (err) {
             error.HostArguments => Status.arguments,
             error.HostVariable => .variable,
@@ -97,7 +73,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         });
     };
     return @backingInt(run(a, job) catch |err| {
-        std.debug.print("{t}\n", .{err});
+        debug.print("{t}\n", .{err});
         return @backingInt(@as(Status, switch (err) {
             error.HostConfinement, error.NoListener => .confinement,
             error.HostBusy => .busy,
@@ -133,27 +109,14 @@ const host_machine: u16 = switch (builtin.cpu.arch) {
 
 pub fn parse(a: A, args: []const Z) !Job {
     if (args.len < 5) return error.HostArguments;
+    const bounds = Bounds.parse(args[1]) orelse return error.HostArguments;
     if (!rules.supported()) return error.GapLandlock;
-    var numbers: [6]u64 = undefined;
-    var it = mem.splitScalar(u8, args[1], ',');
-    for (&numbers) |*n| {
-        n.* = fmt.parseInt(u64, it.next() orelse return error.HostArguments, 10) catch return error.HostArguments;
-    }
-    if (it.next() != null) return error.HostArguments;
-    if (numbers[5] == 0 or numbers[5] > linux_tree.max) return error.HostArguments;
     const image, const source, const out = args[2..5].*;
     var grants: ArrayList(rules.Grant) = .empty;
     var env: ArrayList(?[*:0]const u8) = .empty;
     var rest = args[5..];
     var job: Job = .{
-        .limits = .{
-            .cpu = numbers[0],
-            .file = numbers[1],
-            .wall = numbers[2],
-            .all = numbers[3],
-            .memory = numbers[4],
-            .processes = numbers[5],
-        },
+        .bounds = bounds,
         .grants = undefined,
         .known = undefined,
         .cwd = source,
@@ -700,10 +663,9 @@ fn stop(_: linux.SIG) callconv(.c) void {
 
 /// Nothing of the run is left when this returns.
 pub fn run(a: A, job: Job) !Status {
-    assert(job.limits.processes > 0);
-    assert(job.limits.processes <= linux_tree.max);
+    assert(job.bounds.valid());
     const parent = linux.getppid();
-    try room(job.limits.memory);
+    try room(job.bounds);
     const subreaper = 36;
     if (linux.errno(linux.prctl(subreaper, 1, 0, 0, 0)) != .SUCCESS) return error.HostConfinement;
     const act: linux.Sigaction = .{ .handler = .{ .handler = stop }, .mask = linux.sigemptyset(), .flags = 0 };
@@ -720,7 +682,7 @@ pub fn run(a: A, job: Job) !Status {
     _ = linux.close(up[1]);
     _ = linux.close(down[0]);
     if (linux.errno(forked) != .SUCCESS) return error.HostBusy;
-    var tree: Tree = .of(a, @intCast(job.limits.processes));
+    var tree: Tree = .of(a, @intCast(job.bounds.limits.processes));
     const pid: linux.pid_t = @intCast(forked);
     const listener = switch (answers.take(pid, up[0], down[1]) catch |err| {
         try tree.clear();
@@ -747,23 +709,23 @@ pub fn run(a: A, job: Job) !Status {
     return result;
 }
 
-/// Available memory required before starting a guest, given total host memory and the guest's limit.
-/// Keeps `memory + 4 GiB` headroom on >=32 GiB hosts while capping at `total / 4` so small hosts do not self-deadlock.
-pub fn requiredRoom(total: u64, memory: u64) u64 {
-    // What the person's own programs keep, at most.
-    const spare: u64 = 4 << 30;
-    const wanted = math.add(u64, memory, @min(spare, total / 8)) catch math.maxInt(u64);
-    return @min(wanted, total / 4);
+/// Bytes that the machine has ready beyond those that it keeps for other programs, as the system estimates it. Every
+/// guest counts with what it holds now, whoever started it.
+fn readyBytes(spare_bytes: u64) !u64 {
+    var text: [4096]u8 = undefined;
+    const said = read("/proc/meminfo", &text) orelse return error.HostMemoryUnknown;
+    const row = "MemAvailable:";
+    const at = mem.find(u8, said, row) orelse return error.HostMemoryUnknown;
+    var words = mem.tokenizeAny(u8, said[at + row.len ..], " \n");
+    const ready_kib = fmt.parseInt(u64, words.next() orelse return error.HostMemoryUnknown, 10) catch
+        return error.HostMemoryUnknown;
+    return ready_kib * 1024 -| spare_bytes;
 }
 
-/// What is ready for a new run, as the system estimates it. Every guest that runs counts, whoever started it.
-fn room(memory: u64) !void {
+/// Waits until a new run has room.
+fn room(b: Bounds) !void {
     for (0..600) |_| {
-        var text: [4096]u8 = undefined;
-        const said = read("/proc/meminfo", &text) orelse return error.HostMemoryUnknown;
-        const all = number(said, "MemTotal:") orelse return error.HostMemoryUnknown;
-        const free = number(said, "MemAvailable:") orelse return error.HostMemoryUnknown;
-        if (free >= requiredRoom(all, memory)) return;
+        if (try readyBytes(b.spare_bytes) >= b.awaited_bytes) return;
         const pause = linux.timespec{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
         _ = linux.nanosleep(&pause, null);
     }
@@ -776,12 +738,6 @@ pub fn resident() !u64 {
     var words = mem.tokenizeScalar(u8, read("/proc/self/statm", &text) orelse return error.HostMemoryUnknown, ' ');
     _ = words.next();
     return try fmt.parseInt(u64, words.next() orelse return error.HostMemoryUnknown, 10) * heap.pageSize();
-}
-
-fn number(text: S, name: S) ?u64 {
-    const at = mem.find(u8, text, name) orelse return null;
-    var words = mem.tokenizeAny(u8, text[at + name.len ..], " \n");
-    return (fmt.parseInt(u64, words.next() orelse return null, 10) catch return null) * 1024;
 }
 
 pub fn pipe() error{HostPipe}![2]Fd {
@@ -818,7 +774,7 @@ fn child(job: Job, program: []const rules.Filter, ends: answers.Ends) noreturn {
         .CPU,
         .FSIZE,
         .NOFILE,
-    }, [_]u64{ 0, job.limits.cpu + 1, job.limits.file, files }) |kind, most| {
+    }, [_]u64{ 0, job.bounds.limits.cpu_s + 1, job.bounds.limits.file_bytes, files }) |kind, most| {
         if (!ok(linux.setrlimit(kind, &.{ .cur = most, .max = most }))) fail(ends.tell, .preparation);
     }
     const input = linux.open(job.stdin orelse "/dev/null", .{ .CLOEXEC = true, .NOFOLLOW = job.stdin != null }, 0);
@@ -854,7 +810,8 @@ pub fn now() u64 {
 
 /// Until the first process ended, or a limit is met. Never relies on what the guest controls.
 fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t) !Status {
-    const l = job.limits;
+    const b = job.bounds;
+    const l = b.limits;
     assert(s.tree.?.most == l.processes);
     const ended = linux.pidfd_open(pid, 0);
     if (linux.errno(ended) != .SUCCESS) return error.HostSupervisor;
@@ -887,9 +844,12 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
         looked = time;
         const sum = try s.tree.?.look();
         if (sum.count > l.processes) return .processes;
-        if (sum.bytes > l.memory + sum.count * job.copied) return .memory;
+        const held_bytes = sum.bytes -| sum.count * job.copied;
+        if (held_bytes > l.memory_bytes) return .memory;
+        // It has all that it waited for, so only a machine with more to give lets it go on.
+        if (held_bytes > b.awaited_bytes and try readyBytes(b.spare_bytes) == 0) return .busy;
         const cpu = @max(used, sum.ticks * (std.time.ns_per_s / 100));
-        if (cpu / std.time.ns_per_s >= l.cpu) return .processor;
+        if (cpu / std.time.ns_per_s >= l.cpu_s) return .processor;
         if (job.ask) |ask| tools = tools or try asking(ask);
         if (time - second >= std.time.ns_per_s) {
             if (!tools and cpu - used < (time - second) / 100) idle += time - second;
@@ -897,7 +857,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
             used = cpu;
             tools = false;
         }
-        if (idle > l.wall or time - start > l.all) return .clock;
+        if (idle / std.time.ns_per_s >= l.wall_s or (time - start) / std.time.ns_per_s >= l.all_s) return .clock;
     }
     var status: i32 = 0;
     if (linux.errno(linux.waitpid(pid, &status, 0)) != .SUCCESS) return error.HostSupervisor;
@@ -910,7 +870,7 @@ fn watch(job: Job, s: answers.Supervisor, pid: linux.pid_t, parent: linux.pid_t)
     if (job.tool) return .tool_killed;
     // The system does this when memory runs out.
     if (signal == .KILL) return .busy;
-    std.debug.print("\nended by signal {d}\n", .{word & 0x7f});
+    debug.print("\nended by signal {d}\n", .{word & 0x7f});
     return .failed;
 }
 
@@ -937,6 +897,9 @@ test {
     _ = @import("linux_acts.zig");
 }
 
+/// For tests of the other arguments.
+const any_bounds: Z = "1,1,1,1,1,16,1,1";
+
 test "rust.host a script on Linux sees the directories above what it may read, as realpath asks of each" {
     if (builtin.os.tag != .linux or !rules.supported()) return error.SkipZigTest;
     var arena = heap.ArenaAllocator.init(testing.allocator);
@@ -944,9 +907,11 @@ test "rust.host a script on Linux sees the directories above what it may read, a
     const a = arena.allocator();
     const job = try parse(
         a,
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/b/Cargo.toml", "/ws/b/src", "A=1" },
+        &.{
+            "worker", any_bounds,         "/x/image",  "/ws/a", "/x/out",
+            "+exec",  "/ws/b/Cargo.toml", "/ws/b/src", "A=1",
+        },
     );
-    try testing.expectEqual(@as(u64, 16), job.limits.processes);
     for ([_]S{ "/ws/a", "/x/out", "/ws/b/Cargo.toml", "/ws/b/src" }) |path| {
         for (job.known) |known| {
             if (mem.eql(u8, known, path)) break;
@@ -954,16 +919,10 @@ test "rust.host a script on Linux sees the directories above what it may read, a
     }
     const tool = try parse(
         a,
-        &.{ "worker", "1,1,1,1,1,256", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "--", "cc" },
+        &.{ "worker", "1,1,1,1,1,256,1,1", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "--", "cc" },
     );
     try testing.expect(tool.tool);
-    try testing.expectEqual(@as(u64, 256), tool.limits.processes);
-    for ([_]Z{ "1,1,1,1,1", "1,1,1,1,1,0", "1,1,1,1,1,1025" }) |bad| {
-        try testing.expectError(
-            error.HostArguments,
-            parse(a, &.{ "worker", bad, "/x/image", "/ws/a", "/x/out", "+exec" }),
-        );
-    }
+    try testing.expectEqual(@as(u64, 256), tool.bounds.limits.processes);
 }
 
 test "rust.host linux worker accepts +stdin inside tool cache and rejects paths outside it" {
@@ -974,32 +933,32 @@ test "rust.host linux worker accepts +stdin inside tool cache and rejects paths 
     const job = try parse(
         a,
         &.{
-            "worker", "1,1,1,1,1,16",   "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "worker", any_bounds,       "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
             "+stdin", "/x/cache/stdin", "/x/lib", "--",    "cc",     "-E",    "-",
         },
     );
     try testing.expectEqualStrings("/x/cache/stdin", job.stdin.?);
     for ([_][]const Z{
-        &.{ "worker", "1,1,1,1,1,16", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "+stdin" },
+        &.{ "worker", any_bounds, "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "+stdin" },
         &.{
-            "worker", "1,1,1,1,1,16", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
-            "+stdin", "/etc/passwd",  "--",     "cc",    "-E",     "-",
+            "worker", any_bounds,    "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+stdin", "/etc/passwd", "--",     "cc",    "-E",     "-",
         },
         &.{
-            "worker", "1,1,1,1,1,16",       "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "worker", any_bounds,           "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
             "+stdin", "/x/cache/../secret", "--",     "cc",    "-E",     "-",
         },
         &.{
-            "worker", "1,1,1,1,1,16",         "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "worker", any_bounds,             "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
             "+stdin", "/x/cache_other/stdin", "--",     "cc",    "-E",     "-",
         },
         &.{
-            "worker", "1,1,1,1,1,16",   "/x/zig", "/ws/a",          "/x/out", "+tool", "/x/cache", "/ws/a",
+            "worker", any_bounds,       "/x/zig", "/ws/a",          "/x/out", "+tool", "/x/cache", "/ws/a",
             "+stdin", "/x/cache/stdin", "+stdin", "/x/cache/stdin", "--",     "cc",    "-E",       "-",
         },
         &.{
-            "worker", "1,1,1,1,1,16", "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
-            "+exec",  "--",           "cc",     "-E",    "-",
+            "worker", any_bounds, "/x/zig", "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a",
+            "+exec",  "--",       "cc",     "-E",    "-",
         },
     }) |bad| {
         try testing.expectError(error.HostArguments, parse(a, bad));
@@ -1023,14 +982,16 @@ test "rust.host linux worker feeds staged stdin file to confined tool" {
     const out_file = try fs.path.joinZ(a, &.{ root, "out.txt" });
     const Ctx = struct { out: Z, want: S };
     const ctx: Ctx = .{ .out = out_file, .want = expected };
+    const limits: Limits = .{
+        .cpu_s = 5,
+        .file_bytes = 1 << 20,
+        .wall_s = 5,
+        .all_s = 10,
+        .memory_bytes = 256 << 20,
+    };
+    const bounds = limits.alone();
     const status = try run(a, .{
-        .limits = .{
-            .cpu = 5,
-            .file = 1 << 20,
-            .wall = 5 * std.time.ns_per_s,
-            .all = 10 * std.time.ns_per_s,
-            .memory = 256 << 20,
-        },
+        .bounds = bounds,
         .grants = &.{
             .{ .path = root, .rights = rules.Rights.own, .required = true },
             .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } },
@@ -1068,13 +1029,7 @@ test "rust.host linux worker feeds staged stdin file to confined tool" {
     const symlink_path = try fs.path.joinZ(a, &.{ root, "cache", "link" });
     try tmp.dir.symLink(t.io, try fs.path.join(a, &.{ root, "target.txt" }), "cache/link", .{});
     const refused = try run(a, .{
-        .limits = .{
-            .cpu = 5,
-            .file = 1 << 20,
-            .wall = 5 * std.time.ns_per_s,
-            .all = 10 * std.time.ns_per_s,
-            .memory = 256 << 20,
-        },
+        .bounds = bounds,
         .grants = &.{
             .{ .path = root, .rights = rules.Rights.own, .required = true },
             .{ .path = "/dev/null", .rights = .{ .read_file = true, .write_file = true } },
@@ -1106,9 +1061,9 @@ test "rust.host linux worker grants read+execute only to +exec-read under +tools
     defer arena.deinit();
     const a = arena.allocator();
     const job = try parse(a, &.{
-        "worker",    "1,1,1,1,1,16", "/x/image", "/ws/a",   "/x/out",
-        "+exec",     "+tools",       "/x/shims", "/x/priv", "+exec-read",
-        "/deps/bin", "/ws/docs",     "A=1",
+        "worker",    any_bounds, "/x/image", "/ws/a",   "/x/out",
+        "+exec",     "+tools",   "/x/shims", "/x/priv", "+exec-read",
+        "/deps/bin", "/ws/docs", "A=1",
     });
     try t.expect(job.forks);
     const want_exec: rules.Rights = .{ .read_file = true, .read_dir = true, .execute = true };
@@ -1131,35 +1086,35 @@ test "rust.host linux worker grants read+execute only to +exec-read under +tools
         } else return error.TestExpectedEqual;
     }
     const invalid = [_][]const Z{
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+exec-read", "/deps/bin" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+exec-read", "/deps/bin" },
         &.{
-            "worker", "1,1,1,1,1,16", "/x/image",  "/ws/a", "/x/out", "+exec", "+library",
-            "/x/lib", "+exec-read",   "/deps/bin",
+            "worker", any_bounds,   "/x/image",  "/ws/a", "/x/out", "+exec", "+library",
+            "/x/lib", "+exec-read", "/deps/bin",
         },
         &.{
-            "worker", "1,1,1,1,1,16", "/x/image",  "/ws/a", "/x/out", "+tool", "/x/cache",
-            "/ws/a",  "+exec-read",   "/deps/bin", "--",    "cc",
+            "worker", any_bounds,   "/x/image",  "/ws/a", "/x/out", "+tool", "/x/cache",
+            "/ws/a",  "+exec-read", "/deps/bin", "--",    "cc",
         },
         &.{
-            "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+tool",      "/x/cache",
-            "/ws/a",  "+exec",        "+tools",   "/x/s",  "/x/p",   "+exec-read", "/deps/bin",
+            "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+tool",      "/x/cache",
+            "/ws/a",  "+exec",    "+tools",   "/x/s",  "/x/p",   "+exec-read", "/deps/bin",
             "--",     "cc",
         },
         &.{
-            "worker",   "1,1,1,1,1,16", "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
-            "/x/shims", "/x/priv",      "+exec-read",
+            "worker",   any_bounds, "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
+            "/x/shims", "/x/priv",  "+exec-read",
         },
         &.{
-            "worker",   "1,1,1,1,1,16", "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
-            "/x/shims", "/x/priv",      "+exec-read", "rel",
+            "worker",   any_bounds, "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
+            "/x/shims", "/x/priv",  "+exec-read", "rel",
         },
         &.{
-            "worker",   "1,1,1,1,1,16", "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
-            "/x/shims", "/x/priv",      "+exec-read", "/",
+            "worker",   any_bounds, "/x/image",   "/ws/a", "/x/out", "+exec", "+tools",
+            "/x/shims", "/x/priv",  "+exec-read", "/",
         },
         &.{
-            "worker",   "1,1,1,1,1,16", "/x/image", "/ws/a",      "/x/out",    "+exec", "+tools",
-            "/x/shims", "/x/priv",      "/ws/docs", "+exec-read", "/deps/bin",
+            "worker",   any_bounds, "/x/image", "/ws/a",      "/x/out",    "+exec", "+tools",
+            "/x/shims", "/x/priv",  "/ws/docs", "+exec-read", "/deps/bin",
         },
     };
     for (invalid) |argv| try t.expectError(error.HostArguments, parse(a, argv));
@@ -1617,7 +1572,7 @@ test "rust.host linux worker parse grants transitive system DT_NEEDED for +exec 
     const img = try fs.path.joinZ(a, &.{ root_dir, "img" });
     const want_read_only: rules.Rights = .{ .read_file = true };
 
-    const exec_job = try parse(a, &.{ "worker", "1,1,1,1,1,16", img, "/ws/a", "/x/out", "+exec" });
+    const exec_job = try parse(a, &.{ "worker", any_bounds, img, "/ws/a", "/x/out", "+exec" });
     var saw_ssl = false;
     var saw_crypto = false;
     var seen_lib_paths: SeenSet = .empty;
@@ -1641,7 +1596,7 @@ test "rust.host linux worker parse grants transitive system DT_NEEDED for +exec 
     // +library root is also traced for transitive dependencies.
     const lib_job = try parse(
         a,
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+library", ssl_path },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+library", ssl_path },
     );
     var saw_crypto_from_lib = false;
     for (lib_job.grants) |g| {
@@ -1655,7 +1610,7 @@ test "rust.host linux worker parse grants transitive system DT_NEEDED for +exec 
     // +tool does not trace DT_NEEDED from image.
     const tool_job = try parse(
         a,
-        &.{ "worker", "1,1,1,1,1,16", img, "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "--", "cc" },
+        &.{ "worker", any_bounds, img, "/ws/a", "/x/out", "+tool", "/x/cache", "/ws/a", "--", "cc" },
     );
     for (tool_job.grants) |g| {
         try t.expect(!mem.eql(u8, mem.span(g.path), ssl_path));
@@ -1672,17 +1627,17 @@ test "rust.host linux worker grants non-executable +home and injects HOME and XD
     const home = "/x/out.home";
     const cases = [_][]const Z{
         &.{
-            "worker",   "1,1,1,1,1,16",    "/x/image",            "/ws/a", "/x/out", "+exec", "+home", home,
+            "worker",   any_bounds,        "/x/image",            "/ws/a", "/x/out", "+exec", "+home", home,
             "/ws/docs", "HOME=/host/home", "XDG_CACHE_HOME=/bad",
         },
         &.{
-            "worker",          "1,1,1,1,1,16", "/x/image", "/ws/a",    "/x/out",
-            "+exec",           "+tools",       "/x/shims", "/x/priv",  "+exec-read",
-            "/deps/bin",       "+home",        home,       "/ws/docs", "HOME=/host/home",
+            "worker",          any_bounds, "/x/image", "/ws/a",    "/x/out",
+            "+exec",           "+tools",   "/x/shims", "/x/priv",  "+exec-read",
+            "/deps/bin",       "+home",    home,       "/ws/docs", "HOME=/host/home",
             "XDG_CACHE_HOME=",
         },
         &.{
-            "worker",   "1,1,1,1,1,16",    "/x/image", "/ws/a", "/x/out", "+exec", "+library", "/x/lib", "+home", home,
+            "worker",   any_bounds,        "/x/image", "/ws/a", "/x/out", "+exec", "+library", "/x/lib", "+home", home,
             "/ws/docs", "HOME=/host/home",
         },
     };
@@ -1721,47 +1676,23 @@ test "rust.host linux worker grants non-executable +home and injects HOME and XD
         try t.expect(saw_xdg_env);
     }
     const invalid = [_][]const Z{
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "rel" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out.home/" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/../y" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/./y" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out/sub" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/ws/a" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/image" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/a", "+home", "/x/b" },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "/ws/docs", "+home", home },
-        &.{ "worker", "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/ws/docs", "/ws/docs" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+home" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "rel" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out.home/" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/../y" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/./y" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/out/sub" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/ws/a" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/image" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/x/a", "+home", "/x/b" },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "/ws/docs", "+home", home },
+        &.{ "worker", any_bounds, "/x/image", "/ws/a", "/x/out", "+exec", "+home", "/ws/docs", "/ws/docs" },
         &.{
-            "worker",   "1,1,1,1,1,16", "/x/image", "/ws/a", "/x/out", "+tool",
-            "/x/cache", "/ws/a",        "+home",    home,    "--",     "cc",
+            "worker",   any_bounds, "/x/image", "/ws/a", "/x/out", "+tool",
+            "/x/cache", "/ws/a",    "+home",    home,    "--",     "cc",
         },
     };
     for (invalid) |argv| try t.expectError(error.HostArguments, parse(a, argv));
-}
-
-test "rust.host linux worker requiredRoom preserves large-host headroom and scales on small hosts" {
-    const t = testing;
-    const gib: u64 = 1 << 30;
-    const mib: u64 = 1 << 20;
-    const macro_mem: u64 = 512 * mib;
-    const tool_mem: u64 = 4 * gib;
-
-    // Large hosts (>=32 GiB): unchanged `memory + 4 GiB` headroom.
-    try t.expectEqual(macro_mem + 4 * gib, requiredRoom(64 * gib, macro_mem));
-    try t.expectEqual(tool_mem + 4 * gib, requiredRoom(64 * gib, tool_mem));
-    try t.expectEqual(macro_mem + 4 * gib, requiredRoom(32 * gib, macro_mem));
-    try t.expectEqual(tool_mem + 4 * gib, requiredRoom(32 * gib, tool_mem));
-
-    // Mid/small hosts (<=16 GiB): scaled headroom capped at total / 4.
-    try t.expectEqual(macro_mem + 2 * gib, requiredRoom(16 * gib, macro_mem));
-    try t.expectEqual(4 * gib, requiredRoom(16 * gib, tool_mem));
-    try t.expectEqual(macro_mem + 1 * gib, requiredRoom(8 * gib, macro_mem));
-    try t.expectEqual(2 * gib, requiredRoom(8 * gib, tool_mem));
-    try t.expectEqual(macro_mem + (7_094_124 * 1024) / 8, requiredRoom(7_094_124 * 1024, macro_mem));
-    try t.expectEqual((7_094_124 * 1024) / 4, requiredRoom(7_094_124 * 1024, tool_mem));
-    try t.expectEqual(1 * gib, requiredRoom(4 * gib, macro_mem));
-    try t.expectEqual(1 * gib, requiredRoom(4 * gib, tool_mem));
 }

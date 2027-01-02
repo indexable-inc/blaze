@@ -1,16 +1,13 @@
 //! The processes of one run on Linux. The supervisor is the reaper of all that its guest starts, so none can leave.
 const std = @import("std");
 const linux = std.os.linux;
+const Limits = @import("bounds.zig").Limits;
 const S = []const u8;
 const Pid = linux.pid_t;
 const fmt = std.fmt;
 const mem = std.mem;
 const assert = std.debug.assert;
 
-/// How many processes a run may have by default.
-pub const most = 16;
-/// Highest process limit accepted by the worker.
-pub const max = 1024;
 /// Highest number of task entries inspected when a thread-group leader has exited.
 const max_tasks: u32 = 65536;
 /// Maximum milliseconds spent waiting for thread-group teardown across one `look()` scan.
@@ -18,8 +15,6 @@ const leaderless_wait_ms_max: u32 = 50;
 /// Maximum `EINTR` retries for a single `/proc` read or sleep.
 const max_eintr_retries: u32 = 4;
 comptime {
-    assert(most > 0);
-    assert(most <= max);
     assert(max_tasks > 0);
     assert(leaderless_wait_ms_max > 0);
     assert(max_eintr_retries > 0);
@@ -47,11 +42,11 @@ pub const Tree = struct {
     last: Sum = .{ .count = 1 },
     /// Forks that the guest asked for since `last`.
     forks: usize = 0,
-    most: usize = most,
+    most: usize,
 
     pub fn of(a: mem.Allocator, limit: usize) Tree {
         assert(limit > 0);
-        assert(limit <= max);
+        assert(limit <= Limits.processes_max);
         return .{ .self = linux.getpid(), .a = a, .most = limit };
     }
 
@@ -254,7 +249,7 @@ pub const Tree = struct {
     /// Whether one more process is within the limit.
     pub fn room(t: *Tree) !bool {
         assert(t.most > 0);
-        assert(t.most <= max);
+        assert(t.most <= Limits.processes_max);
         if (t.last.count + t.forks >= t.most) _ = try t.look();
         t.forks += 1;
         return t.last.count + t.forks <= t.most;
@@ -592,7 +587,7 @@ test "rust.host process tree accounts for leaderless thread groups and exiting m
     }
     try t.expect(saw_leaderless);
 
-    var tree: Tree = .of(t.allocator, most);
+    var tree: Tree = .of(t.allocator, 16);
     defer tree.all.deinit(t.allocator);
     const sum = try tree.look();
     try t.expectEqual(@as(usize, 1), sum.count);
