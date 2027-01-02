@@ -4,6 +4,8 @@ const Edition = @import("../../ids.zig").Edition;
 const Code = @import("../../body/typed.zig").Code;
 const source = @import("../solve.zig");
 const debug = std.debug;
+// Fst<T, X> is T, so a receiver can name any X without changing its type.
+const first_type = "trait First{type T;} impl<T,X> First for (T,X){type T=T;} type Fst<T,X>=<(T,X) as First>::T; ";
 pub const receivers =
     "#[lang=\"legacy_receiver\"] trait Lr{} impl<T:?Sized> Lr for &T{} impl<T:?Sized> Lr for &mut T{} #[lang=\"deref\"] trait De{#[lang=\"deref_target\"] type Target:?Sized;} impl<T:?Sized> De for &T{type Target=T;} impl<T:?Sized> De for &mut T{type Target=T;} ";
 const lang = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} ";
@@ -457,6 +459,141 @@ test "rust.items an output elides a lifetime that the inputs write, not one that
         "fn f(x:&W)->&u8{loop{}}",
         "impl<'a> W<'a>{fn f(self:W<'a>)->&u8{loop{}}}",
     }) |case| try expectItems(.rust2021, defs ++ case, "E0106");
+}
+
+test "rust.items a receiver lends its lifetime where its type is written as `Self` or as in the header" {
+    const defs = lang ++
+        receivers ++
+        "struct S; type A=S; type I<T>=T; trait As{type E;} struct M; impl As for M{type E=S;} " ++
+        "trait Q{fn q<'a>(&self,x:&'a u8)->&'a u8;} trait R{fn r<'a>(&'a self,x:&u8)->&'a u16;} " ++
+        "struct V<X:?Sized>(*const X); type J<X>=V<X>; trait Tr<X:?Sized>{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} ";
+    const macros =
+        "macro_rules! m{($t:ty)=>{$t}} macro_rules! i{($t:ty)=>{impl $t{fn f(self:&$t,x:&u8)->&$t{self}}}} ";
+    inline for (.{
+        .{ "impl S{fn f(self:&S,x:&u8)->&S{self}}", true },
+        .{ "impl A{fn f(self:&Self,x:&u8)->&S{self}}", true },
+        .{ "impl S{fn f(self:&I<S>,x:&u8)->&S{self}}", true },
+        .{ "impl S{fn f(self:&(S),x:&u8)->&S{self}}", true },
+        .{ "impl S{fn f(self:&m!(S),x:&u8)->&S{self}}", true },
+        .{ "impl m!(S){fn f(self:&S,x:&u8)->&S{self}}", true },
+        .{ "i!(S);", true },
+        .{ "impl R for u16{fn r(self:&u16,x:&u8)->&u16{self}}", true },
+        .{ "impl S{fn f(self:&A,x:&u8)->&A{self}}", false },
+        .{ "impl A{fn f(self:&A,x:&u8)->&A{self}}", false },
+        .{ "impl A{fn f(self:&S,x:&u8)->&S{self}}", false },
+        .{ "impl (S){fn f(self:&S,x:&u8)->&S{self}}", false },
+        .{ "impl S{fn f<'a>(self:&'a A,x:&u8)->&A{self}}", false },
+        .{ "impl V<fn(V<u8>)>{fn f(self:&J<fn(V<u8>)>,x:&u8)->&V<fn(V<u8>)>{self}}", true },
+        .{ "impl V<fn()->V<u8>>{fn f(self:&J<fn()->V<u8>>,x:&u8)->&V<fn()->V<u8>>{self}}", true },
+        .{ "impl V<dyn Tr<V<u8>>>{fn f(self:&J<dyn Tr<V<u8>>>,x:&u8)->&V<dyn Tr<V<u8>>>{self}}", true },
+        .{ "impl<'a> V<fn(&'a V<u8>)>{fn f(self:V<fn(&'a V<u8>)>,x:&'a u8,y:&u8)->&u8{x}}", true },
+        .{ "impl<'a> V<dyn Tr<&'a V<u8>>>{fn f(self:V<dyn Tr<&'a V<u8>>>,x:&'a u8,y:&u8)->&u8{x}}", true },
+        .{ "impl S{fn f(self:&A,x:&u8)->&u8{x}}", true },
+        .{ "impl A{fn f(self:&S,x:&u8)->&u8{x}}", true },
+        .{ "impl S{fn f<'a>(self:&A,x:&'a u8)->&u8{x}}", true },
+        .{ "impl S{fn f<'a>(self:&'a A,x:&u8)->&u8{x}}", true },
+        .{ "impl S{fn f(self:&&A,x:&u8)->&u8{x}}", true },
+        .{ "impl S{fn f(self:&<M as As>::E,x:&u8)->&u8{x}}", true },
+        .{ "impl<T> Q for T{fn q(self:&T,x:&u8)->&u8{x}}", true },
+        .{ "impl Q for [u8]{fn q(self:&[u8],x:&u8)->&u8{x}}", true },
+        .{ "impl S{fn f(self:&S,x:&u8)->&u8{x}}", false },
+        .{ "impl A{fn f(self:&Self,x:&u8)->&u8{x}}", false },
+        .{ "impl Q for u16{fn q(self:&u16,x:&u8)->&u8{x}}", false },
+        .{ "impl V<fn(V<u8>)>{fn f(self:&J<fn(V<u8>)>,x:&u8)->&u8{x}}", false },
+        .{ "impl V<dyn Tr<V<u8>>>{fn f(self:&J<dyn Tr<V<u8>>>,x:&u8)->&u8{x}}", false },
+    }) |row| {
+        errdefer debug.print("{s}\n", .{row[0]});
+        try t.expectEqual(row[1], try source.acceptsIn(.rust2021, macros ++ row[0] ++ defs));
+    }
+    inline for (.{
+        "impl S{fn f(self:&A)->&A{self}}",
+        "impl S{fn f(self:&A,x:u8)->&A{self}}",
+        "impl S{fn f(self:&A,x:&u8,y:&u8)->&u8{x}}",
+        "impl S{fn f<'a>(self:&&'a S,x:&u8)->&S{self}}",
+        "impl V<fn(&V<u8>)>{fn f(self:&V<fn(&V<u8>)>,x:&u8)->&V<fn(&V<u8>)>{self}}",
+        "impl V<dyn for<'x> Tr<&'x V<u8>>>{fn f(self:&V<dyn for<'x> Tr<&'x V<u8>>>,x:&u8)->&u8{x}}",
+    }) |case| try expectItems(.rust2021, defs ++ case, "E0106");
+    // A trait inside of a method reads the header of the impl around it. One inside of the header does not.
+    const first = first_type ++ "struct K<const N:usize>; ";
+    inline for (.{
+        .{ "impl S{fn g(){trait T:Sized{fn f<'a>(self:Fst<Self,&'a S>,x:&u8,y:&u8)->&u8;}}}", null },
+        .{ "impl K<{trait T:Sized{fn f<'a>(self:Fst<Self,&'a K<1>>,x:&u8,y:&u8)->&u8;} 1}>{}", "E0106" },
+    }) |row| try expectItems(.rust2021, defs ++ first ++ row[0], row[1]);
+}
+
+test "rust.items an `impl Trait` in a receiver lends the references to `Self` in its bounds" {
+    const defs = lang ++
+        receivers ++
+        "struct S; type A=S; struct R<'a>(&'a u8); struct V<X:?Sized>(*const X); trait Tr<X:?Sized>{} trait It{type Item;} " ++
+        first_type ++
+        "struct W<T,X>(T,X); impl<T,X> Lr for W<T,X>{} impl<T,X> De for W<T,X>{type Target=T;} " ++
+        "#[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} " ++
+        "#[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} ";
+    const macros = "macro_rules! m{($t:ty)=>{$t}} ";
+    // The body fits a result that has the lifetime of `x`.
+    inline for (.{
+        .{ "f(self:Fst<Self,impl Copy>,x:&u8)", true },
+        .{ "f(self:Fst<Self,impl Tr<u8>>,x:&u8)", true },
+        .{ "f(self:Fst<Self,impl O()>,x:&u8)", true },
+        .{ "f(self:Fst<Self,impl O(u32)->u32>,x:&u8)", true },
+        .{ "f(self:Fst<Self,impl It<Item=u8>>,x:&u8)", true },
+        .{ "f(self:Fst<Self,impl Copy+for<'x> Tr<&'x u8>>,x:&u8)", true },
+        .{ "f<'a>(self:Fst<Self,impl Tr<&'a u8>>,x:&u8)", true },
+        .{ "f<'a>(self:Fst<Self,impl Tr<&'a A>>,x:&u8)", true },
+        .{ "f<'a>(self:Fst<Self,&'a impl Tr<u8>>,x:&u8)", true },
+        .{ "f<'a>(self:Fst<Self,impl Tr<&'a Self>>,x:&'a u8)", true },
+        .{ "f<'a>(self:Fst<Self,(impl Tr<&'a Self>,impl It<Item=&'a S>)>,x:&'a u8,y:&u8)", true },
+        .{ "f<'a>(self:Fst<Self,impl Tr<&'a Self>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,impl Tr<&'a S>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,&'a impl Tr<Self>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,impl It<Item=&'a Self>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,impl It<Item=impl Tr<&'a Self>>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,&'a impl It<Item=impl Tr<Self>>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,(impl Tr<u8>,impl Tr<&'a Self>)>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,m!(impl Tr<&'a Self>)>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,impl Tr<m!(&'a Self)>>,x:&u8)", false },
+        .{ "f<'a>(self:Fst<Self,impl Tr<V<dyn Tr<&'a Self>>>>,x:&u8)", false },
+    }) |row| {
+        errdefer debug.print("{s}\n", .{row[0]});
+        try t.expectEqual(
+            row[1],
+            try source.acceptsIn(.rust2021, macros ++ "impl S{fn " ++ row[0] ++ "->&u8{x}}" ++ defs),
+        );
+    }
+    inline for (.{
+        .{ "fn f<'a>(self:Fst<Self,impl Tr<&'a Self>>)->&u8{loop{}}", null },
+        .{ "fn f<'a,'b>(self:Fst<Self,(impl Tr<&'a Self>,impl Tr<&'b Self>)>,x:&u8)->&u8{x}", "E0106" },
+        .{ "fn f<'a,'b>(self:Fst<Self,impl It<Item=(&'a Self,&'b Self)>>,x:&u8)->&u8{x}", "E0106" },
+        // rustc also says E0801 for each of these.
+        .{ "fn f(self:&impl Copy)->&u8{loop{}}", "E0106" },
+        .{ "fn f(self:&impl Tr<u8>)->&u8{loop{}}", "E0106" },
+        // Each lifetime that the bounds of an `async fn` leave out is another one.
+        .{ "async fn f(self:Fst<Self,(impl Tr<&u8>,impl Tr<&Self>)>)->&u8{loop{}}", null },
+        .{ "async fn f(self:Fst<Self,(impl Tr<&Self>,impl Tr<&Self>)>)->&u8{loop{}}", "E0106" },
+        .{ "async fn f(self:Fst<Self,impl It<Item=(impl Tr<&Self>,&Self)>>)->&u8{loop{}}", "E0106" },
+        .{ "async fn f(self:Fst<Self,impl It<Item=(m!(impl Copy),&Self)>>)->&u8{loop{}}", null },
+        .{ "async fn f(self:Fst<Self,impl It<Item=(m!(impl Tr<&Self>),&Self)>>)->&u8{loop{}}", "E0106" },
+        // rustc says E0658: only an `async fn` may leave a lifetime out there.
+        .{ "fn f(self:Fst<Self,impl Tr<&Self>>,x:&u8)->&u8{x}", "E0106" },
+        // rustc crashes.
+        .{ "fn f(self:Fst<Self,impl for<'x> Tr<&'x Self>>,x:&u8)->&u8{x}", "E0106" },
+        .{ "fn f(self:Fst<Self,impl O(&Self)>,x:&u8)->&u8{x}", "E0106" },
+        // rustc says E0562: it does not allow `impl Trait` in a function pointer.
+        .{ "fn f(self:V<fn(impl Tr<u8>)>){}", "E0307" },
+        .{ "fn f(self:fn(impl Copy)){}", "E0307" },
+    }) |row| try expectItems(.rust2021, macros ++ defs ++ "impl S{" ++ row[0] ++ "}", row[1]);
+    // A signature is made before what it implies is known.
+    const bounded =
+        "trait Q{} struct B<T:Q,X>(T,X); impl<T:Q,X> Lr for B<T,X>{} impl<T:Q,X> De for B<T,X>{type Target=T;} ";
+    inline for (.{ "", "#![feature(blaze_implied_bounds)] ", "#![feature(blaze_anon_params)] " }, 0..) |feature, i| {
+        inline for (.{
+            .{ "impl S{fn f(self:&impl Tr<u8>,x:&u8)->&u8{x}}", "E0801" },
+            .{ "impl S{fn f<'a>(self:W<Self,impl Tr<&'a Self>>,x:&u8)->&u8{loop{}}}", null },
+            .{ "impl<'a> R<'a>{fn f(self:W<R<'static>,impl Copy>,x:&u8)->&u8{x}}", "E0308" },
+            .{ "impl<'a> R<'a>{fn f(self:W<R<'static>,impl Tr<u8>>,x:&u8)->&u8{x}}", "E0308" },
+            .{ "trait T:Sized{fn f(self:B<Self,impl Tr<u8>>,x:&u8)->&u8;}", if (i == 0) "E0307" else null },
+        }) |row| try expectItems(.rust2021, feature ++ defs ++ bounded ++ row[0], row[1]);
+    }
 }
 
 test "rust.items an async function and an impl may leave a lifetime out of a path in places" {

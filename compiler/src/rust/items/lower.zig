@@ -198,7 +198,10 @@ pub fn reference(
     const saved = c.object;
     defer c.object = saved;
     c.object = region;
-    return q.types.make(.{ .ref = .{ .region = region, .ty = try lower(q, d, c, inner), .mutability = mutability } });
+    const before = if (c.receiver) |r| r.mentions else 0;
+    const referent = try lower(q, d, c, inner);
+    if (c.receiver) |r| if (r.mentions != before) try r.lend(q, region, c.depth);
+    return q.types.make(.{ .ref = .{ .region = region, .ty = referent, .mutability = mutability } });
 }
 
 fn placeholder(q: anytype, d: Def, c: *Context, n: Index, sort: ty.Sort) Error!ty.Term {
@@ -261,6 +264,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     if (paths.object(q, d, &n)) |nodes| return @import("bounds.zig").dynamic(q, d, c, nodes);
     // Only the directly enclosing type contributes an object lifetime.
     if (tr.tag(n) != .ty_paren) c.object = null;
+    if (c.receiver) |r| r.noteSelfMention(q, d, n);
     switch (tr.get(n)) {
         .ty_path => |x| return paths.path(q, d, c, x.path),
         .ty_self_implicit => return selfType(q, d),
@@ -326,7 +330,10 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_impl => {
             const target = q.find(d, n) orelse return q.fail(d, "E0562");
             return switch (q.kind(target)) {
-                .param_impl => q.param(target),
+                .param_impl => blk: {
+                    if (c.receiver) |r| try @import("bounds.zig").argumentLends(q, target, r);
+                    break :blk q.param(target);
+                },
                 .opaque_type => blk: {
                     if (q.kind(d) != .opaque_type) break :blk opaqueType(q, d, c, target);
                     // One in a bound of another captures from the signature that has both, not from the binder of the

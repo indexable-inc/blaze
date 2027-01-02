@@ -1,4 +1,4 @@
-//! Lower declaration bounds once, keeping the binder on each predicate.
+//! Lower declaration bounds, keeping the binder on each predicate.
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
@@ -8,6 +8,7 @@ const query = @import("../types/query.zig");
 const paths = @import("paths.zig");
 const lower = @import("lower.zig");
 const constrained = @import("constrained.zig");
+const SelfBorrow = @import("elision.zig").SelfBorrow;
 const Context = @import("context.zig").Context;
 const Def = ids.Def;
 const Error = query.Error;
@@ -59,6 +60,20 @@ const Set = struct {
 
     fn bounds(s: *Set, q: anytype, d: Def, base: Context, subject: Term, list: tree.List) Error!void {
         for (q.source(d).tree.list(list)) |n| try s.bound(q, d, base, subject, n);
+    }
+
+    fn argument(s: *Set, q: anytype, d: Def, receiver: ?*SelfBorrow) Error!void {
+        const owner = q.parent(d) orelse return q.fail(d, "argument owner");
+        const g = try q.generics(owner);
+        const subject = try q.param(d);
+        var start = g.at(q.types.field(subject, .param, .index)).region_start;
+        try s.bounds(q, d, .{
+            .impl_region = if (start) |*next| next else null,
+            .shown = lower.shows(q, owner),
+            .receiver = receiver,
+            // Each lifetime of a binder in here is bound inside of the signature.
+            .depth = 1,
+        }, subject, q.node(d).ty_impl.bounds);
     }
 
     fn bound(s: *Set, q: anytype, d: Def, base: Context, subject: Term, n: tree.Index) Error!void {
@@ -367,6 +382,12 @@ pub fn declared(q: anytype, d: Def) Error![]const ty.Pred {
     return collect(q, d, .header);
 }
 
+/// Notes in `receiver` the references to `Self` in the bounds of `d`, an `impl Trait` in the type of that receiver.
+pub fn argumentLends(q: anytype, d: Def, receiver: *SelfBorrow) Error!void {
+    var s: Set = .{};
+    try s.argument(q, d, receiver);
+}
+
 fn collect(q: anytype, d: Def, which: Set.SelfBounds) Error![]const ty.Pred {
     switch (q.kind(d)) {
         .trait,
@@ -386,7 +407,6 @@ fn collect(q: anytype, d: Def, which: Set.SelfBounds) Error![]const ty.Pred {
     }
     var s: Set = .{};
     const g = try q.generics(d);
-    var next: u32 = 0;
     for (g.own, g.start..) |p, i| {
         if (p.hole != null) {
             const value = try p.term(q.types, @intCast(i));
@@ -400,16 +420,7 @@ fn collect(q: anytype, d: Def, which: Set.SelfBounds) Error![]const ty.Pred {
         if (p.def == d) continue;
         switch (q.node(p.def)) {
             .param_type => |x| try s.bounds(q, p.def, .{ .named = true }, try q.param(p.def), x.bounds),
-            .ty_impl => |x| {
-                const elides = g.own[0].sort == .region and g.own[0].synthetic;
-                try s.bounds(
-                    q,
-                    p.def,
-                    .{ .impl_region = if (elides) &next else null, .shown = lower.shows(q, d) },
-                    try q.param(p.def),
-                    x.bounds,
-                );
-            },
+            .ty_impl => try s.argument(q, p.def, null),
             .param_const => |x| {
                 var c: Context = .{ .named = true };
                 try s.add(q, .{ .const_has_type = .{
@@ -738,14 +749,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
         }
     }
     var s: Set = .{};
-    const inner: Context = .{
-        .depth = c.depth + 1,
-        .generics = c.generics,
-        .holes = c.holes,
-        .around = c,
-        .said = c.said,
-        .said_depth = c.said_depth + 1,
-    };
+    const inner = c.inside();
     for (nodes) |node| {
         if (t.tag(node) == .bound_outlives) continue;
         const flags: tree.BoundFlags, const path = switch (t.get(node)) {

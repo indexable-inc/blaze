@@ -3,33 +3,8 @@ const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
 const ids = @import("../ids.zig");
+const elision = @import("elision.zig");
 const Def = ids.Def;
-
-/// The lifetimes that the inputs of a function write or elide, for what its output elides. One that only a type's
-/// value shows is not among them: neither those of `Self`, nor of `Self::X`, nor of an alias. Nor is one inside
-/// a function pointer or `Fn(..)`, or bound by a `for<..>`.
-pub const Said = struct {
-    only: ?ty.Region = null,
-    several: bool = false,
-
-    pub fn output(s: Said) ?ty.Region {
-        return if (s.several) null else s.only;
-    }
-
-    pub fn add(s: *Said, q: anytype, r: ty.Region, depth: u32) !void {
-        var at = r;
-        switch (q.types.get(r)) {
-            .re_bound => |b| {
-                if (b.depth < depth) return;
-                at = try q.types.make(.{ .re_bound = .{ .depth = b.depth - depth, .index = b.index } });
-            },
-            .re_param, .re_static => {},
-            else => return,
-        }
-        s.several = s.several or (s.only != null and s.only.? != at);
-        s.only = at;
-    }
-};
 
 /// The lifetimes of a `for<..>`. A macro under it is lowered from another buffer than the one that names them.
 pub const Binder = struct {
@@ -81,14 +56,31 @@ pub const Context = struct {
     /// An elided lifetime does not come from `around`, as in the output of `Fn(..)` and `fn(..)`.
     /// Otherwise it does: `&mut dyn Iterator<Item = &T>` elides both alike.
     shut: bool = false,
-    /// Where to note each lifetime, and how many binders lie between.
-    said: ?*Said = null,
+    /// Where to note each lifetime that the inputs of a function write or elide, and how many binders lie between.
+    /// One that only a type's value shows is not among them: neither those of `Self`, nor of `Self::X`, nor of an
+    /// alias. Nor is one inside a function pointer or `Fn(..)`, or bound by a `for<..>`.
+    said: ?*elision.Said = null,
     said_depth: u32 = 0,
+    /// Where to note the references to `Self` in the type of a receiver. Null in Blaze 2027, which goes by the type
+    /// instead of by what is written.
+    receiver: ?*elision.SelfBorrow = null,
     generics: ?*const query.Generics = null,
     /// Where `_` gets its variable. A declaration has none.
     holes: ?*@import("../types/infer.zig").Table = null,
     /// The `_` that stands for the errors of a function, which read as `!` until its body says them.
     errors: tree.Index = .none,
+
+    pub fn inside(c: *Context) Context {
+        return .{
+            .depth = c.depth + 1,
+            .generics = c.generics,
+            .holes = c.holes,
+            .around = c,
+            .receiver = c.receiver,
+            .said = c.said,
+            .said_depth = c.said_depth + 1,
+        };
+    }
 
     /// The context of a `where` clause under `for<names..>`. None of its `bounds` can have a `for<..>` too.
     pub fn clause(q: anytype, d: Def, names: tree.List, bounds: tree.List) query.Error!Context {

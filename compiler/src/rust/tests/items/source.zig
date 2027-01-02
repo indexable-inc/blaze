@@ -230,6 +230,34 @@ test "rust.items modes parameter and result signatures" {
             "for<'a,'b> fn(Pin<&'a mut X>,&'b X)->&'a X",
         },
         .{ "impl X{fn f(self,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'a X" },
+        .{ "impl X{fn f(self:&X,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'a X" },
+        .{ "type Y=X; impl X{fn f(self:&Y,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'a X" },
+        .{
+            "type Pin<T>(T) type Y=X; impl X{fn f(self:Pin<&mut Y>,x:X)->&X{loop{}}}",
+            "for<'a,'b> fn(Pin<&'a mut X>,&'b X)->&'a X",
+        },
+        .{
+            "type Pin<T>(T) type Y=X; impl X{fn f(self:Pin<&Y>,x:X)->&X from self{loop{}}}",
+            "for<'a,'b> fn(Pin<&'a X>,&'b X)->&'a X",
+        },
+        .{
+            "type Pin<T>(T) type Y<'a>=Pin<&'a X>; impl X{fn f(self:Y<'_>,x:X)->&X{loop{}}}",
+            "for<'a,'b> fn(Pin<&'a X>,&'b X)->&'a X",
+        },
+        .{
+            "type G<T>(t:T) impl G<&'static G<X>>{fn f(self:&G<&'static G<X>>,x:X)->&X{loop{}}}",
+            "for<'a,'b> fn(&'a G<&'static G<X>>,&'b X)->&'a X",
+        },
+        .{
+            "type Y=X; impl X{extern \"C\" fn f(self:&Y,x:&X)->&X{loop{}}}",
+            "for<'a,'b> extern \"C\" fn(&'a X,&'b X)->&'a X",
+        },
+        .{
+            "impl Q for (X,X){extern \"C\" fn f(self:&(X,X),x:&X)->&(X,X){self}} trait Q{extern \"C\" fn f(self:&Self,x:&X)->&Self;}",
+            "for<'a,'b> extern \"C\" fn(&'a (X,X),&'b X)->&'a (X,X)",
+        },
+        .{ "impl X{fn f(self:&&X,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a &'b X,&'a X)->&'a X" },
+        .{ "type Y=X; impl X{fn f(self:&&Y,x:X)->&X{loop{}}}", "for<'a,'b> fn(&'a &'b X,&'a X)->&'a X" },
         .{ "impl X{fn f(mut self,x:X)->&X from self{loop{}}}", "for<'a,'b> fn(&'a mut X,&'b X)->&'a X" },
         .{ "impl X{fn f(self,x:X)->&X from x{loop{}}}", "for<'a,'b> fn(&'a X,&'b X)->&'b X" },
         .{ "impl X{fn f(move self,x:X)->&X{loop{}}}", "fn(X,&X)->&X" },

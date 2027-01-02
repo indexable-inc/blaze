@@ -11,6 +11,7 @@ const G = query.Generics;
 const E = query.Error;
 const Def = ids.Def;
 const testing = std.testing;
+const ArrayList = std.ArrayList;
 
 fn inherits(q: anytype, d: Def) bool {
     return switch (q.kind(d)) {
@@ -104,10 +105,12 @@ pub fn generics(q: anytype, d: Def) E!G {
         },
         else => {},
     };
+    var starts: ArrayList(u32) = .empty;
+    defer starts.deinit(q.a);
     const elided: u32 = if (q.kind(d) == .impl)
         try implRegions(q, d)
     else if (fun and q.node(d).item_fn.flags.suspends())
-        try argumentRegions(q, d)
+        try argumentRegions(q, d, &starts)
     else
         @intFromBool(lifetimes == 0 and fieldElision(q, d));
     count += elided;
@@ -133,6 +136,7 @@ pub fn generics(q: anytype, d: Def) E!G {
         len = 1;
     }
     var defaults = false;
+    var argument_starts: []const u32 = if (elided != 0) starts.items else &.{};
     for (q.children(d)) |child| {
         const kind = q.kind(child);
         const sort: ty.Sort = switch (kind) {
@@ -155,8 +159,13 @@ pub fn generics(q: anytype, d: Def) E!G {
             else => continue,
         };
         params[len] = .{ .name = q.name(child), .def = child, .sort = sort, .synthetic = kind == .param_impl };
+        if (kind == .param_impl and argument_starts.len != 0) {
+            params[len].region_start = argument_starts[0];
+            argument_starts = argument_starts[1..];
+        }
         len += 1;
     }
+    std.debug.assert(argument_starts.len == 0);
     if (defaults) {
         // A default can reference the prefix without asking for its own unfinished query.
         var c: Context = .{ .generics = &g, .named = true };
@@ -278,19 +287,17 @@ pub fn implSelfRegions(q: anytype, d: Def) u32 {
     return uses.elided;
 }
 
-/// How many lifetimes the bounds of the `impl Trait` arguments leave out.
-fn argumentRegions(q: anytype, d: Def) E!u32 {
-    var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d };
+fn argumentRegions(q: anytype, d: Def, starts: *ArrayList(u32)) E!u32 {
+    var elided: u32 = 0;
     for (q.children(d)) |child| {
-        if (q.kind(child) == .param_impl) {
-            uses.owner = child;
-            uses.text = q.source(child).tokens.text;
-            uses.t = &q.source(child).tree;
-            uses.list(q.node(child).ty_impl.bounds, .header);
-        }
+        if (q.kind(child) != .param_impl) continue;
+        try starts.append(q.a, elided);
+        var uses = Uses(@TypeOf(q)).init(q, child);
+        uses.list(q.node(child).ty_impl.bounds, .header);
+        elided +|= uses.elided;
+        if (elided > 1 << 21) return q.fail(d, "argument lifetime count");
     }
-    if (uses.elided > 1 << 21) return q.fail(d, "argument lifetime count");
-    return uses.elided;
+    return elided;
 }
 
 fn implRegions(q: anytype, d: Def) E!u32 {
@@ -402,8 +409,8 @@ fn Uses(comptime Q: type) type {
         worker: Q,
         owner: Def,
         elided: u32 = 0,
-        anonymous: std.ArrayList(G.Param) = .empty,
-        dependent: std.ArrayList(struct { index: usize, target: Def, args: tree.Index }) = .empty,
+        anonymous: ArrayList(G.Param) = .empty,
+        dependent: ArrayList(struct { index: usize, target: Def, args: tree.Index }) = .empty,
         search: ?*@import("paths.zig").Search = null,
         subject: ty.Term = .err,
         failure: ?E = null,

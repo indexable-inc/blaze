@@ -7,7 +7,7 @@ const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const lo = @import("lower.zig");
 const Context = @import("context.zig").Context;
-const Said = @import("context.zig").Said;
+const Said = @import("elision.zig").Said;
 const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 const Index = tree.Index;
@@ -107,7 +107,7 @@ fn argumentsFor(
         .paren_args => |a| {
             if (g.count() != supplied.len + 1 or !((try q.trait(target)).flags.paren_sugar)) return q.fail(d, "E0658");
             const inputs = try q.a.alloc(ty.Arg, a.inputs.len);
-            var said: Said = .{};
+            var said: Said = .none;
             c.said = &said;
             c.said_depth = 0;
             for (tr.list(a.inputs), inputs) |n, *arg| arg.* = .of(.ty, try lo.lower(q, d, c, n));
