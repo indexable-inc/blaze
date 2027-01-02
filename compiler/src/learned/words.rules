@@ -33,6 +33,7 @@ rule (mul x 0) => 0
 rule (smulh x 0) => 0
 rule (umulh x 0) => 0
 rule (umulh x 1) => 0
+rule (umulh x A) => (lsr x (sub W log2A)) if (bit_and (cmp_ne A 1) (bit_and (cmp_ne A 0) (cmp_eq (bit_and A (sub A 1)) 0)))
 rule (mul x 1) => x
 rule (mul x A) => (shl x log2A) if (bit_and (cmp_ne A 0) (cmp_eq (bit_and A (sub A 1)) 0))
 rule (udiv x 1) => x
@@ -100,6 +101,9 @@ rule (cmp_eq (asr x A) ones) => (cmp_lt x 0) if (cmp_eq A (sub W 1))
 rule (cmp_eq (asr x A) 0) => (cmp_le 0 x) if (cmp_eq A (sub W 1))
 rule (cmp_lt (asr x A) ones) => 0 if (cmp_eq A (sub W 1))
 rule (cmp_lt 0 (asr x A)) => 0 if (cmp_eq A (sub W 1))
+# Logical right shift by W-1 yields the sign bit (0 or 1).
+rule (cmp_eq (lsr x A) 0) => (cmp_le 0 x) if (cmp_eq A (sub W 1))
+rule (cmp_ne (lsr x A) 0) => (cmp_lt x 0) if (cmp_eq A (sub W 1))
 rule (cmp_ult x sign) => (cmp_le 0 x)
 rule (cmp_ult smax x) => (cmp_lt x 0)
 # Every set bit of x & A also occurs in A.
@@ -171,6 +175,7 @@ rule (low64 x) => x
 
 # Mistakes that the test and Lean must find.
 wrong (mul x A) => (shl x (sub A 1)) if (bit_and (cmp_ne A 0) (cmp_eq (bit_and A (sub A 1)) 0))
+wrong (umulh x A) => (lsr x log2A) if (bit_and (cmp_ne A 1) (bit_and (cmp_ne A 0) (cmp_eq (bit_and A (sub A 1)) 0)))
 wrong (udiv x A) => (lsr x A) if (bit_and (cmp_ne A 0) (cmp_eq (bit_and A (sub A 1)) 0))
 wrong (shl (shl x A) B) => (shl x (add A B))
 wrong (shl (shl x A) B) => 0 if (bit_and (cmp_ult A W) (cmp_ult B (sub W A)))
