@@ -121,8 +121,9 @@ fn buildBlaze(b: *Build) void {
     // What a script needs of Blaze lies beside it. The big two are unoptimised here: the one script compiles no C.
     const usable = b.addWriteFiles();
     const asked = usable.addCopyFile(exe.getEmittedBin(), exe.out_filename);
-    if (target.result.os.tag == .macos or target.result.os.tag == .linux) {
+    if (target.result.os.tag == .macos or target.result.os.tag == .linux or target.result.os.tag == .windows) {
         const mac = target.result.os.tag == .macos;
+        const win = target.result.os.tag == .windows;
         // The bytes of the worker, the shim and the two libraries are in the names of what scripts and macros gave.
         // Symbols hold the checkout's path and numbers that change with unrelated code, so none has any.
         const worker = if (mac)
@@ -139,9 +140,13 @@ fn buildBlaze(b: *Build) void {
             b.addExecutable(.{
                 .name = "blaze-host-worker",
                 .root_module = b.createModule(.{
-                    .root_source_file = b.path("src/rust/host/linux_worker.zig"),
+                    .root_source_file = b.path(if (win)
+                        "src/windows_worker_main.zig"
+                    else
+                        "src/rust/host/linux_worker.zig"),
                     .target = target,
                     .optimize = .safe,
+                    .link_libc = if (win) true else null,
                     .strip = true,
                 }),
             });
@@ -218,18 +223,25 @@ fn buildBlaze(b: *Build) void {
         // A changed bridge needs a new library but no script again, so a score brings its own.
         score_step.dependOn(&beside.step);
         // Loaded into each script, so it holds nothing but its own few functions.
-        const parents = b.addLibrary(.{
-            .name = "blaze-host-parents",
-            .linkage = .dynamic,
-            .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true }),
-        });
-        parents.root_module.addCSourceFile(.{
-            .file = b.path(if (mac) "src/rust/host/parents.c" else "src/rust/host/linux_shells.c"),
-        });
-        _ = usable.addCopyFile(parents.getEmittedBin(), parents.out_filename);
-        const loaded = b.addInstallArtifact(parents, .{ .dest_dir = .{ .override = .bin } });
-        tools.dependOn(&loaded.step);
-        user_step.dependOn(&loaded.step);
+        if (!win) {
+            const parents = b.addLibrary(.{
+                .name = "blaze-host-parents",
+                .linkage = .dynamic,
+                .root_module = b.createModule(.{
+                    .target = target,
+                    .optimize = .fast,
+                    .link_libc = true,
+                    .strip = true,
+                }),
+            });
+            parents.root_module.addCSourceFile(.{
+                .file = b.path(if (mac) "src/rust/host/parents.c" else "src/rust/host/linux_shells.c"),
+            });
+            _ = usable.addCopyFile(parents.getEmittedBin(), parents.out_filename);
+            const loaded = b.addInstallArtifact(parents, .{ .dest_dir = .{ .override = .bin } });
+            tools.dependOn(&loaded.step);
+            user_step.dependOn(&loaded.step);
+        }
         b.step("host-macros", "Install the library that macro programs open").dependOn(&beside.step);
     }
 
@@ -668,7 +680,6 @@ fn confining(
     optimize: std.builtin.OptimizeMode,
 ) void {
     const os = target.result.os.tag;
-    if (os == .windows) return;
     step.dependOn(&b.addExecutable(.{
         .name = "host_tool_main",
         .root_module = b.createModule(.{
@@ -698,6 +709,17 @@ fn confining(
                 .root_source_file = b.path("src/rust/host/linux_worker.zig"),
                 .target = target,
                 .optimize = optimize,
+            }),
+        }).step);
+    }
+    if (os == .windows) {
+        step.dependOn(&b.addExecutable(.{
+            .name = "windows_worker",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/windows_worker_main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
             }),
         }).step);
     }

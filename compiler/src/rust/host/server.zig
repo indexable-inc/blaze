@@ -1,6 +1,7 @@
 //! One expansion arena. Discard the expansion on any error.
 //! Tags follow with_api! in the pinned bridge/mod.rs, in declaration order.
 const std = @import("std");
+const builtin = @import("builtin");
 const b = @import("bridge.zig");
 const nfc = @import("../syntax/nfc.zig");
 const runs = @import("../syntax/lex_runs.zig");
@@ -138,16 +139,50 @@ pub const Server = struct {
     unused: ArrayList(u32) = .empty,
     remaining: usize = 2_000_000,
 
+    fn sameRootPrefix(path: S, root: S) bool {
+        if (path.len < root.len) return false;
+        for (path[0..root.len], root) |a_ch, b_ch| {
+            const a_sep = a_ch == '/' or a_ch == '\\';
+            const b_sep = b_ch == '/' or b_ch == '\\';
+            if (a_sep and b_sep) continue;
+            if (std.ascii.toLower(a_ch) != std.ascii.toLower(b_ch)) return false;
+        }
+        if (path.len == root.len) return true;
+        if (root.len > 0 and (root[root.len - 1] == '/' or root[root.len - 1] == '\\')) return true;
+        return path[root.len] == '/' or path[root.len] == '\\';
+    }
+
     fn granted(s: *const Server, path: S) bool {
-        if (path.len == 0 or mem.findAny(u8, path, "\x00\\") != null) return false;
-        const absolute = path[0] == '/';
-        var parts = mem.splitScalar(u8, path[@intFromBool(absolute)..], '/');
+        if (builtin.os.tag != .windows) {
+            if (path.len == 0 or mem.findAny(u8, path, "\x00\\") != null) return false;
+            const absolute = path[0] == '/';
+            var parts = mem.splitScalar(u8, path[@intFromBool(absolute)..], '/');
+            while (parts.next()) |part| {
+                if (part.len == 0 or mem.eql(u8, part, "..")) return false;
+            }
+            if (!absolute) return s.roots.len > 0;
+            for (s.roots) |root| {
+                if (mem.eql(u8, path, root) or (mem.startsWith(u8, path, root) and path[root.len] == '/')) return true;
+            }
+            return false;
+        }
+        if (path.len == 0 or mem.findScalar(u8, path, 0) != null) return false;
+        if (path[0] == '\\') return false;
+        const drive_abs = path.len >= 3 and
+            std.ascii.isAlphabetic(path[0]) and
+            path[1] == ':' and
+            (path[2] == '\\' or path[2] == '/');
+        if (!drive_abs and path.len >= 2 and path[1] == ':') return false;
+        const posix_abs = path[0] == '/';
+        const absolute = drive_abs or posix_abs;
+        const rest = path[if (drive_abs) 3 else if (posix_abs) 1 else 0..];
+        var parts = mem.splitAny(u8, rest, "/\\");
         while (parts.next()) |part| {
             if (part.len == 0 or mem.eql(u8, part, "..")) return false;
         }
         if (!absolute) return s.roots.len > 0;
         for (s.roots) |root| {
-            if (mem.eql(u8, path, root) or (mem.startsWith(u8, path, root) and path[root.len] == '/')) return true;
+            if (sameRootPrefix(path, root)) return true;
         }
         return false;
     }
@@ -877,6 +912,16 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     s.roots = &.{"/root"};
     try t.expect(s.granted("file") and s.granted("/root/child"));
     for ([_]S{ "/root2", "/root/../private", "../private", "/root//child" }) |path| try t.expect(!s.granted(path));
+    if (builtin.os.tag == .windows) {
+        s.roots = &.{"C:\\root"};
+        for ([_]S{ "C:\\root\\child", "c:/root/child", "sub\\file" }) |path| try t.expect(s.granted(path));
+        for ([_]S{ "C:\\root2", "C:\\root\\..\\secret", "C:rel", "\\\\server\\share", "C:\\root\\\\child" }) |path| {
+            try t.expect(!s.granted(path));
+        }
+        s.roots = &.{"C:\\"};
+        try t.expect(s.granted("C:\\child") and s.granted("c:/child"));
+        s.roots = &.{"/root"};
+    }
     try s.env.put(s.a, "v", null);
     try s.paths.put(s.a, "x", {});
     _ = try s.dispatch("\x00" ++ count ++ "v\x01", &bytes);

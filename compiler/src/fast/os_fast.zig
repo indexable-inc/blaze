@@ -512,6 +512,27 @@ pub const Win = struct {
     pub extern "kernel32" fn SetConsoleOutputCP(page: u32) callconv(.winapi) W.BOOL;
     pub extern "kernel32" fn CancelSynchronousIo(thread: W.HANDLE) callconv(.winapi) W.BOOL;
     pub extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
+    pub extern "kernel32" fn GetModuleHandleExW(
+        flags: u32,
+        name: ?*const anyopaque,
+        module: *?Handle,
+    ) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn VirtualQuery(
+        address: ?*const anyopaque,
+        buffer: *anyopaque,
+        length: usize,
+    ) callconv(.winapi) usize;
+    pub extern "kernel32" fn GetEnvironmentVariableW(
+        name: [*:0]const u16,
+        buffer: ?[*]u16,
+        size: u32,
+    ) callconv(.winapi) u32;
+    pub extern "kernel32" fn SetEnvironmentVariableW(
+        name: [*:0]const u16,
+        value: ?[*:0]const u16,
+    ) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn SetStdHandle(which: u32, handle: Handle) callconv(.winapi) W.BOOL;
+    pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
     pub const open_socket = @extern(*const fn (
         family: i32,
         kind: i32,

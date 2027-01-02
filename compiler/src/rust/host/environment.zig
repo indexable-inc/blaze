@@ -80,7 +80,23 @@ pub fn complete(
     }
     if (r.path) |path| try vars.tool("PATH", path);
     try vars.put("OUT_DIR", r.out_dir);
-    try vars.put("TMPDIR", try temporary(a, r.out_dir));
+    const tmp = try temporary(a, r.out_dir);
+    try vars.put("TMPDIR", tmp);
+    if (@import("builtin").os.tag == .windows) {
+        try vars.put("TMP", tmp);
+        try vars.put("TEMP", tmp);
+        if (r.path != null) {
+            // Point build scripts at the broker shims when the caller did not override compiler variables.
+            for ([_][2]S{
+                .{ "CC", "cc" },
+                .{ "CXX", "c++" },
+                .{ "AR", "ar" },
+                .{ "RANLIB", "ranlib" },
+            }) |pair| {
+                if (!vars.table.contains(pair[0])) try vars.put(pair[0], pair[1]);
+            }
+        }
+    }
     try vars.tool("CARGO", r.cargo);
     try vars.tool("RUSTC", r.rustc_probe);
     try vars.tool("RUSTDOC", r.rustdoc);

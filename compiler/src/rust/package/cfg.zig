@@ -15,7 +15,10 @@ pub fn flags(triple: S, side: Side) ![]const S {
     inline for (platforms) |platform| {
         if (mem.eql(u8, triple, platform.triple)) return switch (side) {
             .target => platform.cfg,
-            .host => comptime unwinding(platform.cfg),
+            .host => if (comptime mem.indexOf(u8, platform.triple, "-windows-") != null)
+                platform.cfg
+            else
+                comptime unwinding(platform.cfg),
         };
     }
     return error.UnsupportedPackageTarget;
@@ -374,8 +377,9 @@ test "rust.package every unit cfg round trips through target selection" {
         }) |x| {
             if (mem.eql(u8, platform.triple, x)) break true;
         } else false;
+        const win = mem.indexOf(u8, platform.triple, "-windows-") != null;
         try testing.expectEqual(if (tables) Panic.unwind else .abort, try panic(platform.triple, .target));
-        try testing.expectEqual(Panic.unwind, try panic(platform.triple, .host));
+        try testing.expectEqual(if (win) Panic.abort else .unwind, try panic(platform.triple, .host));
         try testing.expectEqualStrings(
             if (mem.startsWith(u8, platform.triple, "wasm32")) "32" else "64",
             try pointerWidth(platform.triple),
@@ -383,7 +387,7 @@ test "rust.package every unit cfg round trips through target selection" {
         // Only the panic strategy tells the sides apart.
         for (cfg, try flags(platform.triple, .host)) |x, y| {
             if (mem.startsWith(u8, x, "panic=")) {
-                try testing.expectEqualStrings("panic=\"unwind\"", y);
+                try testing.expectEqualStrings(if (win) "panic=\"abort\"" else "panic=\"unwind\"", y);
             } else {
                 try testing.expectEqualStrings(x, y);
             }

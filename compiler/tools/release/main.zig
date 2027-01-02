@@ -304,7 +304,11 @@ fn installedNative(a: A, io: Io, program: S, dir: S) !u8 {
     // #5227. A .S file needs both the preprocessor and the assembler on either Linux architecture.
     try put(a, io, at, "src/value.S",
         \\#include "value.h"
+        \\#ifdef _WIN32
+        \\.section .rdata,"dr"
+        \\#else
         \\.section .rodata
+        \\#endif
         \\.balign 4
         \\.globl assembled
         \\assembled:
@@ -507,7 +511,6 @@ const uses = [_]Use{
         .of = .ripgrep,
         .words = &.{"check"},
         .fails = &.{
-            .{ .os = .windows },
             .{ .os = .linux, .version = old_version },
             .{ .os = .linux, .version = new_version },
             .{ .os = .macos, .version = old_version },
@@ -517,7 +520,6 @@ const uses = [_]Use{
         .of = .ripgrep,
         .words = &.{build_word},
         .fails = &.{
-            .{ .os = .windows },
             .{ .os = .linux, .version = old_version },
             .{ .os = .linux, .version = new_version },
         },
@@ -527,7 +529,6 @@ const uses = [_]Use{
         .words = &.{ "run", "--", "--version" },
         .prints = "ripgrep 14.1.1",
         .fails = &.{
-            .{ .os = .windows },
             .{ .os = .linux, .version = old_version },
             .{ .os = .linux, .version = new_version },
         },
@@ -536,6 +537,7 @@ const uses = [_]Use{
         .of = .ripgrep,
         .words = &.{"test"},
         .fails = &.{
+            // Un-elevated symlink creation tests abort under Windows panic="abort" until SEH unwinding lands.
             .{ .os = .windows },
             .{ .os = .linux, .version = old_version },
             .{ .os = .linux, .version = new_version },
@@ -684,6 +686,8 @@ fn installed(a: A, io: Io, blaze: S, version: S, given: S) !u8 {
     if (builtin.os.tag == .linux) {
         if (builtin.cpu.arch == .x86_64) bad |= try installedPackages(a, io, program, dir);
         bad |= try installedElf(a, io, program, dir);
+    }
+    if (builtin.os.tag == .linux or builtin.os.tag == .windows) {
         bad |= try installedNative(a, io, program, dir);
         bad |= try installedProbes(a, io, program, dir);
     }

@@ -462,7 +462,6 @@ pub const Gap = error{
     UnsupportedGitDependency,
     UnsupportedGitEntry,
     UnsupportedHostFile,
-    UnsupportedHostProgram,
     UnsupportedLockHeader,
     UnsupportedLockVersion,
     UnsupportedMacroIdentifierNormalization,

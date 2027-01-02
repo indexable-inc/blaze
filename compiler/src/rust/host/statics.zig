@@ -12,6 +12,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const A = std.mem.Allocator;
 const mem = std.mem;
+const os_fast = @import("../../fast/os_fast.zig");
+const ArrayList = std.ArrayList;
 const Word = usize;
 
 const Change = struct { word: u32, call: u32, from: Word, to: Word };
@@ -23,7 +25,7 @@ pub const Statics = struct {
     /// By word: before the first call, and after the last one that was looked at.
     first: []Word,
     last: []Word,
-    changes: std.ArrayList(Change) = .empty,
+    changes: ArrayList(Change) = .empty,
 
     /// `inside` is any address in the image.
     pub fn of(a: A, inside: *const anyopaque) !Statics {
@@ -32,6 +34,7 @@ pub const Statics = struct {
             try std.posix.dl_iterate_phdr(&it, error{OutOfMemory}, Elf.see);
             return if (it.live.items.len == 0) error.UnknownMacroImage else start(a, it.live.items);
         }
+        if (builtin.os.tag == .windows) return windowsOf(a, inside);
         if (builtin.os.tag != .macos) return error.UnsupportedMacroSystem;
         const macho = std.macho;
         const header: *const macho.mach_header_64 =
@@ -42,7 +45,7 @@ pub const Statics = struct {
         const base = @intFromPtr(header);
         var text: ?u64 = null;
         for ([_]bool{ true, false }) |finding| {
-            var live: std.ArrayList([]Word) = .empty;
+            var live: ArrayList([]Word) = .empty;
             var at: usize = 0;
             for (0..header.ncmds) |_| {
                 const command: *const macho.load_command = @ptrCast(@alignCast(commands + at));
@@ -121,6 +124,12 @@ pub const Statics = struct {
         }
     }
 
+    /// Sets `changed` for every call that modified any static word, without probing on empty tokens.
+    pub fn markAllChanged(s: *const Statics, changed: []bool) void {
+        @memset(changed, false);
+        for (s.changes.items) |c| changed[c.call] = true;
+    }
+
     /// Sets `changed` for the calls that changed more than an initialisation does. `probe.run()` runs every macro of
     /// the batch on no tokens. Nothing may follow it in this process.
     pub fn judge(s: *Statics, probe: anytype, changed: []bool) !void {
@@ -148,7 +157,7 @@ const Elf = struct {
     a: A = undefined,
     inside: usize = 0,
     end: usize = 0,
-    live: std.ArrayList([]Word) = .empty,
+    live: ArrayList([]Word) = .empty,
 
     fn see(info: *std.posix.dl_phdr_info, _: usize, e: *Elf) error{OutOfMemory}!void {
         const all = info.phdr[0..info.phnum];
@@ -175,20 +184,83 @@ const Elf = struct {
     }
 };
 
+const MemoryBasicInformation = extern struct {
+    base_address: ?*anyopaque,
+    allocation_base: ?*anyopaque,
+    allocation_protect: u32,
+    partition_id: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    type_: u32,
+};
+
+fn windowsOf(a: A, inside: *const anyopaque) !Statics {
+    const Win = os_fast.Win;
+    var mod: ?std.os.windows.HANDLE = null;
+    // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (0x4) | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT (0x2)
+    if (Win.GetModuleHandleExW(0x6, inside, &mod) == .FALSE) return error.UnknownMacroImage;
+    const base = @intFromPtr(mod orelse return error.UnknownMacroImage);
+    const dos: [*]const u8 = @ptrFromInt(base);
+    if (mem.readInt(u16, dos[0..2], .little) != 0x5A4D) return error.UnknownMacroImage;
+    const e_lfanew = mem.readInt(u32, dos[0x3C..0x40], .little);
+    const pe = dos + e_lfanew;
+    if (mem.readInt(u32, pe[0..4], .little) != 0x00004550) return error.UnknownMacroImage;
+    const num_sections = mem.readInt(u16, pe[6..8], .little);
+    const opt_size = mem.readInt(u16, pe[20..22], .little);
+    const sections = pe + 24 + opt_size;
+    var live: ArrayList([]Word) = .empty;
+    for (0..num_sections) |i| {
+        const sec = sections + i * 40;
+        const characteristics = mem.readInt(u32, sec[36..40], .little);
+        if (characteristics & 0x80000000 == 0) continue; // IMAGE_SCN_MEM_WRITE
+        const virtual_size = mem.readInt(u32, sec[8..12], .little);
+        const virtual_address = mem.readInt(u32, sec[12..16], .little);
+        if (virtual_size == 0) continue;
+        var addr = base + virtual_address;
+        const limit = addr + virtual_size;
+        while (addr < limit) {
+            var mbi: MemoryBasicInformation = undefined;
+            if (Win.VirtualQuery(@ptrFromInt(addr), &mbi, @sizeOf(MemoryBasicInformation)) == 0) break;
+            const region_start = @intFromPtr(mbi.base_address orelse break);
+            const region_end = region_start +| mbi.region_size;
+            if (region_end <= addr) break;
+            const end = @min(limit, region_end);
+            const protect = mbi.protect & 0xFF;
+            const writable = protect == 0x04 or protect == 0x08 or protect == 0x40 or protect == 0x80;
+            if (mbi.state == 0x1000 and (mbi.protect & 0x100) == 0 and writable) {
+                const from = mem.alignForward(usize, addr, @sizeOf(Word));
+                const to = mem.alignBackward(usize, end, @sizeOf(Word));
+                if (to > from) {
+                    try live.append(a, @as([*]Word, @ptrFromInt(from))[0 .. (to - from) / @sizeOf(Word)]);
+                }
+            }
+            addr = end;
+        }
+    }
+    return if (live.items.len == 0) error.UnknownMacroImage else Statics.start(a, live.items);
+}
+
 /// Two runs get different addresses for the same thing.
 fn allocated(word: Word) bool {
     if (word % 16 != 0 or word == 0) return false;
     if (builtin.os.tag == .macos) return std.c.malloc_size(@ptrFromInt(word)) != 0;
+    if (builtin.os.tag == .windows) {
+        const Win = os_fast.Win;
+        var mbi: MemoryBasicInformation = undefined;
+        if (Win.VirtualQuery(@ptrFromInt(word), &mbi, @sizeOf(MemoryBasicInformation)) == 0) return false;
+        // MEM_COMMIT (0x1000) and MEM_PRIVATE (0x20000)
+        return mbi.state == 0x1000 and mbi.type_ == 0x20000;
+    }
     // Nothing says it of any address here. The heap of the first thread starts behind the program and ends at the
     // break. One elsewhere is taken for state, and then only the key is longer than needed.
     var program: Elf = .{};
     std.posix.dl_iterate_phdr(&program, error{OutOfMemory}, Elf.see) catch return false;
-    return word >= program.end and word < @intFromPtr(@import("../../fast/os_fast.zig").sbrk(0));
+    return word >= program.end and word < @intFromPtr(os_fast.sbrk(0));
 }
 
 test "rust.host statics tell state from what is only initialised" {
     const t = std.testing;
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const Data = struct {

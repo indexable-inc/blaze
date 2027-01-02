@@ -50,7 +50,8 @@ pub const Tools = struct {
 
     pub fn measure(a: A, io: Io, zig: S) ![32]u8 {
         var h = std.crypto.hash.Blake3.init(.{});
-        cache.add(&h, &try cache.fileHash(io, Dir.cwd(), try join(a, &.{ zig, "zig" })));
+        const zig_bin = if (@import("builtin").os.tag == .windows) "zig.exe" else "zig";
+        cache.add(&h, &try cache.fileHash(io, Dir.cwd(), try join(a, &.{ zig, zig_bin })));
         cache.add(&h, &try cache.snapshot(a, io, try join(a, &.{ zig, "lib" }), .{ .made = &.{} }, null));
         return cache.finish(&h);
     }
@@ -549,10 +550,11 @@ pub const Broker = struct {
             // The words of our own confinement and of a machine that ran out, never of the source. Linux refuses a file
             // with the error that a file's own mode also gives, so there a script that takes the right to read from its
             // own source is refused by name too, and does not see the compiler's error.
-            const refusals: []const S = if (@import("builtin").os.tag == .linux)
-                &.{ "Operation not permitted", "PermissionDenied", "Permission denied", "AccessDenied" }
-            else
-                &.{ "Operation not permitted", "PermissionDenied" };
+            const refusals: []const S = switch (@import("builtin").os.tag) {
+                .linux => &.{ "Operation not permitted", "PermissionDenied", "Permission denied", "AccessDenied" },
+                .windows => &.{ "Operation not permitted", "PermissionDenied", "Access is denied", "AccessDenied" },
+                else => &.{ "Operation not permitted", "PermissionDenied" },
+            };
             for (refusals) |words| if (mem.find(u8, ran.stderr, words) != null) return error.ToolOutsideGrants;
             for ([_]S{
                 "File too large",         "Too many open files",
@@ -729,7 +731,7 @@ pub const Broker = struct {
             defer f.close(b.io);
             try f.writeStreamingAll(b.io, text);
         }
-        if (@import("builtin").os.tag == .linux) {
+        if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .windows) {
             // Each concurrent invocation gets a unique intermediate outside the script's output.
             const temporary = try join(a, &.{ b.dir, "cache", try fmt.allocPrint(a, "assembly-{d}.s", .{temp_id}) });
             if (try native_tool.assembly(a, command, temporary)) |jobs| {
@@ -752,7 +754,8 @@ pub const Broker = struct {
         stdin_path: ?S,
         prior: ?process.RunResult,
     ) !process.RunResult {
-        const zig = try join(a, &.{ b.o.tools.zig, "zig" });
+        const zig_bin = if (@import("builtin").os.tag == .windows) "zig.exe" else "zig";
+        const zig = try join(a, &.{ b.o.tools.zig, zig_bin });
         const lib = try join(a, &.{ b.o.tools.zig, "lib" });
         const store = try join(a, &.{ b.dir, "cache" });
         var args: ArrayList(S) = .empty;
@@ -772,10 +775,19 @@ pub const Broker = struct {
         }, [_]S{ store, store, store, lib }) |name, value| {
             try args.append(a, try mem.concat(a, u8, &.{ name, "=", value }));
         }
+        if (@import("builtin").os.tag == .windows) {
+            for ([_]S{ "TEMP", "TMP" }) |name| {
+                try args.append(a, try mem.concat(a, u8, &.{ name, "=", store }));
+            }
+        }
         // The worker puts the program's own name in its place.
         try args.append(a, "--");
         try args.appendSlice(a, command);
         var clean = process.Environ.Map.init(a);
+        defer clean.deinit();
+        if (@import("builtin").os.tag == .windows) {
+            try @import("windows_box.zig").addHostEnv(&clean);
+        }
         var result = try process.run(a, b.io, .{
             .argv = args.items,
             .environ_map = &clean,
@@ -790,17 +802,25 @@ pub const Broker = struct {
     }
 
     fn withinRoots(roots: []const S, path: S) bool {
+        const is_windows = @import("builtin").os.tag == .windows;
         for (roots) |root| {
             debug.assert(root.len >= 2);
-            debug.assert(root[0] == '/');
-            if (mem.startsWith(u8, path, root) and (path.len == root.len or path[root.len] == '/')) return true;
+            debug.assert(fs.path.isAbsolute(root));
+            const match = if (is_windows)
+                std.ascii.startsWithIgnoreCase(path, root)
+            else
+                mem.startsWith(u8, path, root);
+            if (match and (path.len == root.len or fs.path.isSep(path[root.len]))) return true;
         }
         return false;
     }
 
     fn granted(b: *Broker, a: A, path: S) !bool {
-        if (path.len < 2 or path[0] != '/' or mem.findScalar(u8, path, 0) != null) return false;
-        if (!mem.eql(u8, path, Dir.cwd().realPathFileAlloc(b.io, path, a) catch return false)) return false;
+        if (path.len < 2 or !fs.path.isAbsolute(path) or mem.findScalar(u8, path, 0) != null) return false;
+        const real = Dir.cwd().realPathFileAlloc(b.io, path, a) catch return false;
+        const is_windows = @import("builtin").os.tag == .windows;
+        const same = if (is_windows) std.ascii.eqlIgnoreCase(path, real) else mem.eql(u8, path, real);
+        if (!same) return false;
         const roots = try mem.concat(a, S, &.{ &.{ b.o.source, b.o.out }, b.o.reads });
         return withinRoots(roots, path);
     }
@@ -876,7 +896,11 @@ pub const Broker = struct {
         };
         for (active) |frame| {
             if (frame.path) |open_path| {
-                if (mem.eql(u8, open_path, file.real_path)) {
+                const same = if (@import("builtin").os.tag == .windows)
+                    std.ascii.eqlIgnoreCase(open_path, file.real_path)
+                else
+                    mem.eql(u8, open_path, file.real_path);
+                if (same) {
                     why.* = "cyclic response file";
                     return error.InvalidNativeArgument;
                 }
@@ -1111,7 +1135,7 @@ pub const Broker = struct {
 
     fn openResponseFileNoBlock(b: *Broker, real: S, arg: S, why: *S) !OpenResponse {
         debug.assert(real.len >= 2);
-        debug.assert(real[0] == '/');
+        debug.assert(fs.path.isAbsolute(real));
         if (@import("builtin").os.tag != .windows) {
             const fd = posix.openat(
                 posix.AT.FDCWD,
@@ -1150,8 +1174,12 @@ pub const Broker = struct {
 
     fn pushSegmentsReversed(a: A, stack: *ArrayList(S), text: S, why: *S) !void {
         debug.assert(stack.items.len <= response_path_segments_limit);
+        const body = if (@import("builtin").os.tag == .windows and fs.path.isAbsolute(text))
+            text[fs.path.diskDesignatorWindows(text).len..]
+        else
+            text;
         var parts: ArrayList(S) = .empty;
-        var it = mem.splitScalar(u8, text, '/');
+        var it = mem.splitAny(u8, body, if (@import("builtin").os.tag == .windows) "/\\" else "/");
         while (it.next()) |seg| {
             if (seg.len == 0 or mem.eql(u8, seg, ".")) continue;
             if (parts.items.len + stack.items.len >= response_path_segments_limit) {
@@ -1164,11 +1192,21 @@ pub const Broker = struct {
         debug.assert(stack.items.len <= response_path_segments_limit);
     }
 
+    fn absRoot(a: A, path: S) !S {
+        if (@import("builtin").os.tag == .windows) {
+            const disk = fs.path.diskDesignatorWindows(path);
+            if (disk.len != 0) return mem.concat(a, u8, &.{ disk, "\\" });
+        }
+        return "/";
+    }
+
     fn stepPath(a: A, cur: S, seg: S) !S {
         debug.assert(cur.len > 0);
-        debug.assert(cur[0] == '/');
-        if (mem.eql(u8, seg, "..")) return fs.path.dirname(cur) orelse "/";
-        return if (mem.eql(u8, cur, "/")) try mem.concat(a, u8, &.{ "/", seg }) else try join(a, &.{ cur, seg });
+        debug.assert(fs.path.isAbsolute(cur));
+        if (mem.eql(u8, seg, "..")) return fs.path.dirname(cur) orelse cur;
+        const at_root = mem.eql(u8, cur, "/") or
+            (@import("builtin").os.tag == .windows and cur.len == 3 and cur[1] == ':' and fs.path.isSep(cur[2]));
+        return if (at_root) try mem.concat(a, u8, &.{ cur, seg }) else try join(a, &.{ cur, seg });
     }
 
     fn verifyMissingTail(
@@ -1232,7 +1270,7 @@ pub const Broker = struct {
             },
         };
         const target = try a.dupe(u8, link_buf[0..target_len]);
-        if (fs.path.isAbsolute(target)) cur.* = "/";
+        if (fs.path.isAbsolute(target)) cur.* = try absRoot(a, target);
         try pushSegmentsReversed(a, stack, target, why);
     }
 
@@ -1251,11 +1289,11 @@ pub const Broker = struct {
         debug.assert(raw_path.len > 0);
         var stack: ArrayList(S) = .empty;
         try pushSegmentsReversed(a, &stack, raw_path, why);
-        var cur: S = if (fs.path.isAbsolute(raw_path)) "/" else cwd;
+        var cur: S = if (fs.path.isAbsolute(raw_path)) try absRoot(a, raw_path) else cwd;
         var hops: u32 = 0;
         while (stack.pop()) |seg| {
             if (mem.eql(u8, seg, "..")) {
-                cur = fs.path.dirname(cur) orelse "/";
+                cur = fs.path.dirname(cur) orelse cur;
                 continue;
             }
             const child = try stepPath(a, cur, seg);
@@ -2448,6 +2486,22 @@ test "rust.host broker rejects forbidden flags, escapes, and limits in response 
         .program = "cc",
         .cwd = out,
         .args = &.{ "@half_a.rsp", "@half_b.rsp", "@one_byte.rsp" },
+    }, &why));
+
+    const arg_half = try a.alloc(u8, half);
+    @memset(arg_half, 'a');
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/arg_half_a.rsp", .data = arg_half });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/arg_half_b.rsp", .data = arg_half });
+    const exact_arg_bytes = try b.expandResponseFiles(a, .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{ "@arg_half_a.rsp", "@arg_half_b.rsp" },
+    }, &why);
+    try t.expectEqual(@as(usize, 2), exact_arg_bytes.args.len);
+    try t.expectError(error.InvalidNativeArgument, b.expandResponseFiles(a, .{
+        .program = "cc",
+        .cwd = out,
+        .args = &.{ "@arg_half_a.rsp", "@arg_half_b.rsp", "-DX" },
     }, &why));
 
     const too_large = try a.alloc(u8, native_tool.response_file_limit_bytes + 1);

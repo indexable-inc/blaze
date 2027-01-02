@@ -116,7 +116,7 @@ function Install-Blaze {
         if ($got -ne $want) { throw "the download does not match the release's checksum, so nothing was installed. It is $got, and SHA256SUMS says $want." }
 
         # The release writer emits one directory, then sorted regular files. Never extract links or extra paths.
-        $files = @('LICENSE-APACHE', 'LICENSE-MIT', 'README.md', 'blaze-user.pdb', 'blaze.exe')
+        $files = @('LICENSE-APACHE', 'LICENSE-MIT', 'README.md', 'blaze-host-tool.exe', 'blaze-host-worker.exe', 'blaze-macro-host.dll', 'blaze-user.pdb', 'blaze.exe')
         $listing = @(& $tar -tzf $archive)
         if ($LASTEXITCODE -ne 0 -or $listing.Count -ne $files.Count + 1 -or $listing[0] -cnotin @($folder, "$folder/")) {
             throw "Unexpected archive layout for $folder."

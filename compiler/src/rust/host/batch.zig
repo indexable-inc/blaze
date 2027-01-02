@@ -1,6 +1,7 @@
 //! One file of requests, one bounded stdout response. The client registration
 //! index is local to the library. The compiler never receives a function pointer.
 const std = @import("std");
+const builtin = @import("builtin");
 const b = @import("bridge.zig");
 const client = @import("client.zig");
 const api = @import("server.zig");
@@ -8,6 +9,8 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const heap = std.heap;
+/// Avoids committing 1 GiB upfront under Windows VirtualAlloc(MEM_COMMIT) against the 512 MiB macro job limit.
+const windows_scratch = 64 << 20;
 pub const Expansion = struct { frame: S, derived: []const api.Derived, diagnostics: []const api.Diagnostic };
 /// `positions`: the macro asks where its input stands, and the request did not say.
 pub const Answer = union(enum(u8)) { expanded: Expansion, panicked: S, refused: S, positions };
@@ -166,11 +169,12 @@ pub fn serve(
         try base.env.put(a, name, try r.text());
     }
     // Not `alloc`, which writes to every page in a safe build.
+    const scratch_len = if (builtin.os.tag == .windows) windows_scratch else b.most_message;
     const scratch = (heap.page_allocator.rawAlloc(
-        b.most_message,
+        scratch_len,
         .fromByteUnits(heap.page_size_min),
         @returnAddress(),
-    ) orelse return error.OutOfMemory)[0..b.most_message];
+    ) orelse return error.OutOfMemory)[0..scratch_len];
     defer heap.page_allocator.rawFree(scratch, .fromByteUnits(heap.page_size_min), @returnAddress());
     const used = try a.alloc(bool, registry.len);
     @memset(used, false);
@@ -265,11 +269,15 @@ pub fn serve(
     }
     if (r.rest.len != 0) return error.TrailingBridgeData;
     const changed = try a.alloc(bool, count);
-    quiet();
-    try statics.judge(
-        &Probe{ .a = a, .lists = lists, .registry = registry, .used = used, .base = &base, .scratch = scratch },
-        changed,
-    );
+    if (builtin.os.tag == .windows) {
+        statics.markAllChanged(changed);
+    } else {
+        quiet();
+        try statics.judge(
+            &Probe{ .a = a, .lists = lists, .registry = registry, .used = used, .base = &base, .scratch = scratch },
+            changed,
+        );
+    }
     for (flags, changed) |at, yes| out.items[at] = @intFromBool(yes);
     return out.items;
 }

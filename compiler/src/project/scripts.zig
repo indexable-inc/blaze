@@ -57,16 +57,23 @@ fn calledMacros(a: A, units: []const Unit, needed: []const bool) ![]bool {
 fn beside(a: A, io: Io, home: S) !?host.images.Parts {
     const parts = try host.images.Parts.beside(a, io, home);
     for ([_]S{ parts.worker, parts.library, parts.shim, parts.parents }) |file| {
+        if (file.len == 0) continue;
         if (!try files.hasFile(io, file)) return null;
     }
     return parts;
 }
 
-/// Ensures the pinned Zig toolchain exists for `parts`. Null where this platform has no pinned Zig.
+/// Ensures the pinned Zig toolchain exists for `parts`. Null where this platform has no pinned Zig and none is placed.
 fn provision(a: A, io: Io, parts: host.images.Parts, w: *Io.Writer) !?host.images.Parts {
-    const zig = inputs.zig orelse return null;
-    try inputs.need(a, io, zig, parts.zig, w);
-    return parts;
+    if (inputs.zig) |zig| {
+        try inputs.need(a, io, zig, parts.zig, w);
+        return parts;
+    }
+    const zig_exe = try path.join(a, &.{
+        parts.zig,
+        if (@import("builtin").os.tag == .windows) "zig.exe" else "zig",
+    });
+    return if (try files.hasFile(io, zig_exe)) parts else null;
 }
 
 /// The tools beside this program, or those that `published` uses. Null when neither has them.
@@ -202,7 +209,7 @@ pub const Command = struct {
     /// Whether a store lacks its toolchain metadata or worker binary, so replay itself cannot succeed.
     fn brokenStore(a: A, store: host.images.Store) !bool {
         if (try host.images.Parts.installed(a, store) == null) return true;
-        return !try files.hasFile(store.io, try store.tool(a, "worker"));
+        return !try files.hasFile(store.io, try store.tool(a, host.images.worker_name));
     }
 
     /// An ordinary store (`roots == 0`) whose tools differ from those shipped beside this program needs reinstallation;
@@ -1011,13 +1018,14 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     for ([_]S{ "zig/lib", "ordinary/host", "ordinary/src/demo", "corpus", "own" }) |dir| {
         try tmp.dir.createDirPath(t.io, dir);
     }
+    const is_windows = @import("builtin").os.tag == .windows;
     for ([_][2]S{
         .{ "worker1", "w1" },
         .{ "worker2", "w2" },
         .{ "shim", "s1" },
         .{ "parents", "p1" },
         .{ "lib", host.bridge.text ++ "1" },
-        .{ "zig/zig", "z1" },
+        .{ if (is_windows) "zig/zig.exe" else "zig/zig", "z1" },
     }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
     const at = struct {
         fn f(b: A, root: S, name: S) !S {
@@ -1028,7 +1036,7 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
         .worker = try at(a, base, "worker1"),
         .library = try at(a, base, "lib"),
         .shim = try at(a, base, "shim"),
-        .parents = try at(a, base, "parents"),
+        .parents = if (is_windows) "" else try at(a, base, "parents"),
         .zig = try at(a, base, "zig"),
     };
     var new_parts = old_parts;
@@ -1101,7 +1109,7 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     try t.expect(!try Command.ownMatches(a, opened_own, reopened_ordinary, null));
 
     // 4. Broken store (missing installed worker binary): detected before replay fails.
-    try Io.Dir.cwd().deleteFile(t.io, try opened_own.tool(a, "worker"));
+    try Io.Dir.cwd().deleteFile(t.io, try opened_own.tool(a, host.images.worker_name));
     try t.expect(try Command.brokenStore(a, opened_own));
 
     // 5. Offline replay vs live execution through `Command.outputs` when the local Zig directory is absent:
@@ -1168,7 +1176,7 @@ test "rust.check stale host tools upgrade ordinary stores, preserve populated co
     );
     const transcript_key = blk: {
         var in_h = crypto.hash.Blake3.init(.{});
-        const worker_path = try reopened_ordinary.tool(a, "worker");
+        const worker_path = try reopened_ordinary.tool(a, host.images.worker_name);
         for ([_]S{ worker_path, seeded_image.library }) |file_path| {
             seeded_cache.add(&in_h, file_path);
             seeded_cache.add(&in_h, &try seeded_cache.fileHash(t.io, Io.Dir.cwd(), file_path));

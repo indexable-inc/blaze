@@ -16,6 +16,7 @@ const print = std.debug.print;
 const json = std.json;
 const mem = std.mem;
 const process = std.process;
+const fs = std.fs;
 
 const blaze = "blaze";
 const grant_flag = "--grant";
@@ -390,13 +391,52 @@ fn without(text: S) !bool {
     return true;
 }
 
+const max_copy_depth: u8 = 8;
+
+fn copyTree(a: A, io: Io, from: S, to: S, depth: u8) !void {
+    if (depth > max_copy_depth) return error.SymLinkLoop;
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, to);
+    var src = try cwd.openDir(io, from, .{ .iterate = true });
+    defer src.close(io);
+    var dst = try cwd.openDir(io, to, .{});
+    defer dst.close(io);
+    var it = try src.walk(a);
+    defer it.deinit();
+    while (try it.next(io)) |e| switch (e.kind) {
+        .directory => try dst.createDirPath(io, e.path),
+        .file => {
+            if (fs.path.dirname(e.path)) |parent| try dst.createDirPath(io, parent);
+            try e.dir.copyFile(e.basename, dst, e.path, io, .{});
+        },
+        .sym_link => {
+            const info = try e.dir.statFile(io, e.basename, .{ .follow_symlinks = true });
+            switch (info.kind) {
+                .directory => try copyTree(
+                    a,
+                    io,
+                    try fs.path.join(a, &.{ from, e.path }),
+                    try fs.path.join(a, &.{ to, e.path }),
+                    depth + 1,
+                ),
+                .file => {
+                    if (fs.path.dirname(e.path)) |parent| try dst.createDirPath(io, parent);
+                    try e.dir.copyFile(e.basename, dst, e.path, io, .{});
+                },
+                else => {},
+            }
+        },
+        else => {},
+    };
+}
+
 /// The first thing that a new installation runs is a cell, and its home folder is empty. The library of a `published`
 /// compiler must come.
 fn newcomer(a: A, io: Io, given_env: *const process.Environ.Map, program: S, dir: S, published: bool) !void {
     const root = try Io.Dir.cwd().openDir(io, dir, .{});
     defer root.close(io);
     var env = try given_env.clone(a);
-    try env.put("HOME", try std.fs.path.join(a, &.{ dir, home_key }));
+    try env.put("HOME", try fs.path.join(a, &.{ dir, home_key }));
 
     // Two that start at once fetch once.
     try root.createDirPath(io, home_key);
@@ -464,15 +504,17 @@ fn newcomer(a: A, io: Io, given_env: *const process.Environ.Map, program: S, dir
         // It comes while the session runs. A link would lead out of the home folder, which is refused.
         var it = (try root.openDir(io, "home/.blaze/library", .{ .iterate = true })).iterate();
         const digest = (try it.next(io) orelse return error.NoLockFile).name;
-        const from = try std.fs.path.join(
-            a,
-            &.{ given_env.get("HOME") orelse return error.MissingHome, ".blaze/library", digest, "library" },
-        );
-        const copied = try process.run(a, io, .{
-            .argv = &.{ "cp", "-R", from, try std.fs.path.join(a, &.{ "home/.blaze/library", digest }) },
-            .cwd = .{ .path = dir },
-        });
-        if (!copied.term.success()) return error.LibraryNotCopied;
+        const home_dir = given_env.get("HOME") orelse given_env.get("USERPROFILE") orelse return error.MissingHome;
+        const blaze_dir = try fs.path.join(a, &.{ home_dir, ".blaze" });
+        const from = try fs.path.join(a, &.{ blaze_dir, "library", digest, "library" });
+        try copyTree(a, io, from, try fs.path.join(a, &.{ dir, "home/.blaze/library", digest, "library" }), 0);
+        const zig_from = try fs.path.join(a, &.{ blaze_dir, "zig" });
+        if (Io.Dir.cwd().access(io, zig_from, .{})) |_| {
+            try copyTree(a, io, zig_from, try fs.path.join(a, &.{ dir, "home/.blaze/zig" }), 0);
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
     }
     try c.wants("1 + 1", false, &.{"2\n"});
     try c.leave();

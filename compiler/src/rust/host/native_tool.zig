@@ -9,6 +9,8 @@ const ArrayList = std.ArrayList;
 const mem = std.mem;
 const heap = std.heap;
 const assert = std.debug.assert;
+const ascii = std.ascii;
+const fs = std.fs;
 
 const apple = "-apple-";
 const target_flag = "-target";
@@ -435,7 +437,10 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
                 stdout_output = true;
                 try out.appendSlice(a, &.{ "-o", "-" });
             } else {
-                const to = if (mem.eql(u8, name, "/dev/null")) call.nowhere else name;
+                const to = if (mem.eql(u8, name, "/dev/null") or ascii.eqlIgnoreCase(name, "NUL"))
+                    call.nowhere
+                else
+                    name;
                 if (to.ptr != call.nowhere.ptr and !try within(a, call.out, r.cwd, to)) {
                     return error.NativeOutputOutsideOutDir;
                 }
@@ -667,7 +672,7 @@ pub fn assembly(a: A, command: []const S, temporary: S) Refused!?Assembly {
     if (deps and !file) {
         try pre.appendSlice(
             a,
-            &.{ "-MF", try mem.concat(a, u8, &.{ path[0 .. path.len - std.fs.path.extension(path).len], ".d" }) },
+            &.{ "-MF", try mem.concat(a, u8, &.{ path[0 .. path.len - fs.path.extension(path).len], ".d" }) },
         );
     }
     if (deps and !target) try pre.appendSlice(a, &.{ "-MQ", path });
@@ -716,7 +721,7 @@ fn archiver(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
         const reads = equals(how, &.{ "x", "t" });
         if (!reads) for (how) |c| if (mem.findScalar(u8, "rcqsuvDUS", c) == null) return error.UnsupportedNativeFlag;
         // It writes where it runs.
-        if (mem.eql(u8, how, "x") and !mem.eql(u8, r.cwd, call.out) and !try within(a, call.out, "/", r.cwd)) {
+        if (mem.eql(u8, how, "x") and !try sameDir(a, r.cwd, call.out) and !try within(a, call.out, r.cwd, ".")) {
             return error.NativeOutputOutsideOutDir;
         }
         try args.append(a, files[0]);
@@ -738,8 +743,34 @@ fn archiver(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
     return args.items;
 }
 
+fn isWindowsRoot(root: S) bool {
+    return root.len >= 3 and
+        ascii.isAlphabetic(root[0]) and
+        root[1] == ':' and
+        (root[2] == '\\' or root[2] == '/');
+}
+
+fn sameDir(a: A, x: S, y: S) error{OutOfMemory}!bool {
+    if (isWindowsRoot(y)) {
+        const nx = try fs.path.resolveWindows(a, &.{x});
+        const ny = try fs.path.resolveWindows(a, &.{y});
+        return ascii.eqlIgnoreCase(nx, ny);
+    }
+    return mem.eql(u8, x, y);
+}
+
 fn within(a: A, root: S, cwd: S, path: S) error{OutOfMemory}!bool {
-    const full = try std.fs.path.resolvePosix(a, &.{ cwd, path });
+    if (isWindowsRoot(root)) {
+        const norm_root = try fs.path.resolveWindows(a, &.{root});
+        const full = try fs.path.resolveWindows(a, &.{ cwd, path });
+        if (norm_root.len > 0 and (norm_root[norm_root.len - 1] == '\\' or norm_root[norm_root.len - 1] == '/')) {
+            return ascii.startsWithIgnoreCase(full, norm_root) and full.len > norm_root.len;
+        }
+        return ascii.startsWithIgnoreCase(full, norm_root) and
+            full.len > norm_root.len and
+            (full[norm_root.len] == '\\' or full[norm_root.len] == '/');
+    }
+    const full = try fs.path.resolvePosix(a, &.{ cwd, path });
     return mem.startsWith(u8, full, root) and full.len > root.len and full[root.len] == '/';
 }
 
@@ -755,12 +786,31 @@ fn zigTarget(a: A, triple: S, version: S) Refused!S {
         return error.UnsupportedNativeTarget;
     const vendor = parts.next() orelse "";
     if (mem.eql(u8, vendor, "linux") or mem.eql(u8, vendor, "unknown")) {
-        if (vendor[0] == 'u' and !mem.eql(u8, parts.next() orelse "", "linux")) return error.UnsupportedNativeTarget;
+        const os = if (vendor[0] == 'u') parts.next() orelse "" else "linux";
+        if (mem.eql(u8, os, "windows")) {
+            const abi = parts.next() orelse "";
+            if (!equals(abi, &.{ "msvc", "gnu", "gnullvm" }) or parts.next() != null or version.len != 0) {
+                return error.UnsupportedNativeTarget;
+            }
+            // Zig bundles MinGW headers without requiring the Visual Studio SDK.
+            return mem.concat(a, u8, &.{ cpu, "-windows-gnu" });
+        }
+        if (!mem.eql(u8, os, "linux")) return error.UnsupportedNativeTarget;
         const libc = parts.next() orelse "";
         if (!equals(libc, &.{ "gnu", "musl" }) or parts.next() != null or version.len != 0) {
             return error.UnsupportedNativeTarget;
         }
         return mem.concat(a, u8, &.{ cpu, "-linux-", libc });
+    }
+    if (mem.eql(u8, vendor, "pc") or mem.eql(u8, vendor, "windows")) {
+        if (mem.eql(u8, vendor, "pc") and !mem.eql(u8, parts.next() orelse "", "windows")) {
+            return error.UnsupportedNativeTarget;
+        }
+        const abi = parts.next() orelse "";
+        if (!equals(abi, &.{ "msvc", "gnu", "gnullvm" }) or parts.next() != null or version.len != 0) {
+            return error.UnsupportedNativeTarget;
+        }
+        return mem.concat(a, u8, &.{ cpu, "-windows-gnu" });
     }
     if (!mem.eql(u8, vendor, "apple")) return error.UnsupportedNativeTarget;
     const os = parts.next() orelse "";
@@ -768,7 +818,7 @@ fn zigTarget(a: A, triple: S, version: S) Refused!S {
     if (parts.next() != null) return error.UnsupportedNativeTarget;
     // A number after darwin counts kernels, not releases.
     const release = if (version.len != 0) version else if (mem.eql(u8, prefix, "darwin")) "" else os[prefix.len..];
-    for (release) |c| if (!std.ascii.isDigit(c) and c != '.') return error.UnsupportedNativeTarget;
+    for (release) |c| if (!ascii.isDigit(c) and c != '.') return error.UnsupportedNativeTarget;
     return mem.concat(a, u8, &.{ cpu, "-macos", if (release.len == 0) "" else ".", release });
 }
 
@@ -861,6 +911,22 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "clang++", "-arch arm64 -std=c++17 -E x.cc", "c++ -target aarch64-macos " ++ head ++ " -std=c++17 -E x.cc" },
         .{ "cc", "--target=x86_64-apple-macosx10.12 -c a.c", "cc -target x86_64-macos.10.12 " ++ head ++ " -c a.c" },
         .{ "cc", "-c a.c -o /dev/null", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /n" },
+        .{ "cc", "-c a.c -o NUL", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /n" },
+        .{
+            "clang",
+            "--target=x86_64-pc-windows-msvc -c a.c",
+            "cc -target x86_64-windows-gnu " ++ head ++ " -c a.c",
+        },
+        .{
+            "clang",
+            "--target=x86_64-pc-windows-gnu -c a.c",
+            "cc -target x86_64-windows-gnu " ++ head ++ " -c a.c",
+        },
+        .{
+            "clang",
+            "--target=aarch64-pc-windows-msvc -c a.c",
+            "cc -target aarch64-windows-gnu " ++ head ++ " -c a.c",
+        },
         .{ "cc", "-c a.c -o/o/a.o", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /o/a.o" },
         .{
             "cc",
@@ -964,6 +1030,18 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         3,
         (try argv(a, call, .{ .program = "ar", .cwd = "/o/sub", .args = &.{ "x", "/o/liba.a" } }, &why)).len,
     );
+    const win: Call = .{ .host = "x86_64-pc-windows-msvc", .source = "C:\\s", .out = "C:\\o", .nowhere = "C:\\n" };
+    _ = try argv(a, win, .{ .program = "cc", .cwd = "C:\\s", .args = &.{ "-c", "a.c", "-o", "C:\\o\\a.o" } }, &why);
+    try t.expectError(
+        error.NativeOutputOutsideOutDir,
+        argv(a, win, .{ .program = "cc", .cwd = "C:\\s", .args = &.{ "-c", "a.c", "-o", "C:\\s\\a.o" } }, &why),
+    );
+    try t.expectError(
+        error.NativeOutputOutsideOutDir,
+        argv(a, win, .{ .program = "cc", .cwd = "C:\\s", .args = &.{ "-c", "a.c", "-o", "C:\\o\\..\\s\\a.o" } }, &why),
+    );
+    const win_drive: Call = .{ .host = "x86_64-pc-windows-msvc", .source = "C:\\s", .out = "C:\\", .nowhere = "C:\\n" };
+    _ = try argv(a, win_drive, .{ .program = "cc", .cwd = "C:\\s", .args = &.{ "-c", "a.c", "-o", "C:\\a.o" } }, &why);
     const bad = [_]struct { S, S, anyerror }{
         .{ "ld", "", error.UnknownNativeTool },
         .{ "cc", "@flags", error.InvalidNativeArgument },
@@ -977,7 +1055,6 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "cc", "--target=wasm32-unknown-unknown -c a.c", error.UnsupportedNativeTarget },
         .{ "cc", "-arch i386 -c a.c", error.UnsupportedNativeTarget },
         .{ "x86_64-linux-gnu-gcc", "-arch x86_64 -c a.c", error.UnsupportedNativeTarget },
-        .{ "clang", "--target=x86_64-pc-windows-msvc -c a.c", error.UnsupportedNativeTarget },
         .{ "cc", "--target=x86_64-unknown-linux-gnux32 -c a.c", error.UnsupportedNativeTarget },
         .{ "cc", "--param inline-unit-growth=9 -c a.c", error.UnsupportedNativeFlag },
         .{ "cc", "-c a.c --param", error.InvalidNativeArgument },
