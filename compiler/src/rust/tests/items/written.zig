@@ -53,6 +53,71 @@ test "rust.items a path to a trait is a trait object before edition 2021" {
     try t.expectEqual(null, try source.checkIn(.rust2018, "fn f(x:&dyn E){let y:&E=x;}" ++ defs));
 }
 
+test "rust.items a constant that is a const parameter alone is that parameter in each form" {
+    const mac = "macro_rules! e{()=>{}} macro_rules! m{($i:ident)=>{$i}} macro_rules! a{($e:expr)=>{[u8;{$e}]}}";
+    for ([_]struct { []const u8, ?Code }{
+        .{ "fn f<const N:usize>(x:[u8;unsafe{N}])->[u8;N]{x}", null },
+        .{ "fn f<const N:usize>(x:[u8;{#[cfg(any())] let y=1; N}])->[u8;N]{x}", null },
+        .{ "fn f<const N:usize>(x:[u8;{e!{} N}])->[u8;N]{x}", null },
+        .{ "fn f<const N:usize>(x:[u8;m!(N)])->[u8;N]{x}", null },
+        .{ "macro_rules! expr{($e:expr)=>{$e}} fn f<const N:usize>(x:[u8;expr!(N)])->[u8;N]{x}", null },
+        .{ "macro_rules! stmt{($s:stmt)=>{{$s}}} fn f<const N:usize>(x:[u8;stmt!(N)])->[u8;N]{x}", null },
+        .{ "fn f<const N:usize>(x:a!(N))->[u8;N]{x}", null },
+        .{ "fn f<const N:usize>()->[u8;N]{[0;unsafe{N}]}", null },
+        .{ "fn f(x:S<2>)->[u8;2]{x.1} struct S<const N:usize,const M:usize={#[allow(x)] N}>([u8;N],[u8;M]);", null },
+        .{ "fn f<const N:usize>(x:K<{#[cfg(any())] let y=1; N}>)->K<N>{x} struct K<const N:usize>;", null },
+        .{ "fn f<const N:usize,const M:usize>(x:[u8;unsafe{N}])->[u8;M]{x}", .mismatched_types },
+    }) |case| {
+        errdefer debug.print("{s}\n", .{case[0]});
+        const text = try std.mem.concat(t.allocator, u8, &.{ mac, case[0], lang });
+        defer t.allocator.free(text);
+        try t.expectEqual(case[1], try source.check(text));
+    }
+    const inner = "fn f<const N:usize>(x:[u8;({N})])->[u8;N]{x}" ++ lang;
+    for ([_]Edition{ .blaze, .blaze2027 }) |edition| {
+        try t.expectEqual(null, try source.checkIn(edition, inner));
+    }
+    try t.expectEqual(null, try source.check("#![feature(generic_const_exprs)]" ++ inner));
+    try t.expectEqual(null, try source.check(
+        "#![feature(generic_const_exprs)] fn f<const N:usize>(x:[u8;'a:{{N}}])->[u8;N]{x}" ++ lang,
+    ));
+    try t.expectEqual(null, try source.check(
+        "#![feature(gca_macroless_args, gca_min_const_items)] fn f<const N:usize>(x:[u8;{{(N)}}])->[u8;N]{x}" ++ lang,
+    ));
+}
+
+test "rust.items a direct constant keeps the identity of its parameter" {
+    const direct = "#![feature(gca_min_const_items)] #[rustc_builtin_macro(gca)] macro_rules! gca { () => {} } ";
+    try expectItems(.rust2021, direct ++ "type B<const N:usize> = [u8;gca!(N)];" ++ lang, null);
+    try expectItems(.rust2021, direct ++ "type B<const N:bool> = [u8;gca!(N)];" ++ lang, "mismatched_types");
+    inline for (.{ "N", "(N)", "{N}", "gca!(N)" }) |operand| {
+        try t.expectEqual(null, try source.check(
+            direct ++ "fn f<const N:usize>(x:[u8;gca!(" ++ operand ++ ")])->[u8;N]{x}" ++ lang,
+        ));
+    }
+    try t.expectEqual(.mismatched_types, try source.check(
+        direct ++ "fn f<const N:usize,const M:usize>(x:[u8;gca!(N)])->[u8;M]{x}" ++ lang,
+    ));
+    try t.expectEqual(null, try source.check(direct ++ "fn f<const N:usize>()->[u8;N]{[0;gca!(N)]}" ++ lang));
+    try t.expectEqual(
+        .mismatched_types,
+        try source.check(direct ++ "fn f<const N:bool>(){let _=[0u8;gca!(N)];}" ++ lang),
+    );
+    // Only a constant can be `gca!`. rustc refuses it in an expression, which we do not judge yet.
+    try t.expectError(error.BuiltinExpression, source.check(direct ++ "fn f()->usize{gca!(3)}" ++ lang));
+    try t.expectError(error.Reported, source.check(direct ++ "fn f(x:[u8;gca!(3)+1]){}" ++ lang));
+}
+
+test "rust.items a local in a constant can have the name of a const parameter" {
+    const length = "fn f<const N:usize>(x:[u8;{let N=1;N}])";
+    try t.expectEqual(null, try source.check(length ++ "->[u8;1]{x}" ++ lang));
+    try t.expectEqual(.open_constant, try source.check(length ++ "{let N=1;}" ++ lang));
+    try t.expectEqual(null, try source.check(
+        "#![feature(generic_const_exprs)] fn f(x:S)->S<1,2>{x} struct S<const A:usize={let B=1;B},const B:usize=2>;" ++
+            lang,
+    ));
+}
+
 test "rust.items a destructor that runs while compiling needs fields that end there" {
     const defs =
         " #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{}" ++

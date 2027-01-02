@@ -635,6 +635,18 @@ fn sentence(w: *Io.Writer, fault: check.Fault) Io.Writer.Error!void {
                 "the type of a constant parameter cannot name `{s}`, another parameter",
                 .{fault.reason},
             ),
+            .later_parameter => return w.print(
+                "a default can name only the parameters before its own, not `{s}`",
+                .{fault.reason},
+            ),
+            .generic_operation => return w.print(
+                "a constant in a type can be a const parameter alone, but cannot use `{s}` in any other way",
+                .{fault.reason},
+            ),
+            .generic_discriminant => return w.print(
+                "the value of a variant cannot name `{s}`, a generic parameter",
+                .{fault.reason},
+            ),
             .module_arguments => return w.print(
                 "`{s}` is a module here, which takes no generic arguments",
                 .{fault.reason},

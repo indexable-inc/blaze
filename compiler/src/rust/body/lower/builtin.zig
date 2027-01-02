@@ -36,8 +36,9 @@ pub fn lower(b: anytype, i: I, x: @FieldType(t.Node, "expr_builtin")) Error!h.No
         @memcpy(b.field_names.items[start..], offset.fields);
         return .{ .offset_of = .{ .ty = try b.tyNode(offset.ty.node), .fields = .{ .start = start, .len = count } } };
     }
-    const input = state.inputs.get(.{ .buffer = b.buffer, .token = @backingInt(x.name) }) orelse
-        return error.BuiltinExpression;
+    const name: ids.Span = .{ .buffer = b.buffer, .token = @backingInt(x.name) };
+    if (state.diagnostics.direct_constants.contains(name)) return direct(b);
+    const input = state.inputs.get(name) orelse return error.BuiltinExpression;
     const out = b.names.output(place) orelse return error.BuiltinOperands;
     b.buffer = out.buffer;
     const tree = b.tree();
@@ -65,6 +66,14 @@ pub fn lower(b: anytype, i: I, x: @FieldType(t.Node, "expr_builtin")) Error!h.No
             return .{ .format = try alloc(h.Format, b.a, &b.builtins.formats, value) };
         },
     }
+}
+
+/// `gca!(N)` is a constant and no expression, so `gca!(N) + 1` is an error. Only names know where it is right, and
+/// record the parameter on the constant that is nothing else.
+fn direct(b: anytype) Error!h.Node {
+    const whole = b.names.path(b.names.row(b.root).place) orelse return error.BuiltinExpression;
+    const param = whole.constParameter(b.names) orelse return error.BuiltinExpression;
+    return .{ .path = try b.resolvedPath(.{ .def = param }) };
 }
 
 /// What the text of a format takes from an operand. The rules are rustc's: a program sees them through

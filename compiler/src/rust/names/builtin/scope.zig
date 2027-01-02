@@ -9,6 +9,8 @@ const Start = @import("../imports.zig").Start;
 const Def = ids.Def;
 const Snapshot = Crate.Snapshot;
 const crate = @import("../crate.zig");
+const Sample = @import("../sample.zig").Sample;
+const expectCodes = @import("../sample.zig").expectCodes;
 const tokens = @import("../../syntax/tokens.zig");
 const debug = std.debug;
 const heap = std.heap;
@@ -404,14 +406,6 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
 }
 
 test "rust.names statement macros declare for their whole block, once" {
-    const front = crate;
-    const A = Allocator;
-    const Str = []const u8;
-    const fixture = struct {
-        fn read(_: A, source: Str) anyerror!Str {
-            return source;
-        }
-    };
     const provider =
         \\#![recursion_limit = "8"]
         \\mod deep { pub struct X; pub struct T; pub trait Named {} }
@@ -423,7 +417,7 @@ test "rust.names statement macros declare for their whole block, once" {
         \\macro_rules! again { () => { use crate::deep::*; again!(); } }
         \\
     ;
-    for ([_]struct { Str, usize }{
+    for ([_]struct { []const u8, usize }{
         // Before and after the call, in nested items and in the block's own code.
         .{
             "fn a() { fn early(_: X, _: U) {} uses!(U); fn both<A: T0 + Named>(_: X) {} use crate::deep::Named as T0; let x: U; }",
@@ -447,35 +441,17 @@ test "rust.names statement macros declare for their whole block, once" {
         .{ "fn a() { struct S; absent!(); }", 1 },
         .{ "fn a() { again!(); }", 1 },
     }) |case| {
-        errdefer debug.print("{s}\n", .{case[0]});
-        var arena = heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const syms = try a.create(front.Symbols);
-        try syms.init(a);
-        defer syms.deinit();
-        const c = try front.build(a, .{
-            .symbols = syms,
-            .id = @fromBackingInt(0),
-            .name = "sample",
-            .file = try mem.concat(a, u8, &.{ provider, case[0] }),
-            .read = fixture.read,
-            .edition = .rust2021,
-        });
-        errdefer for (c.faults()) |f| debug.print("{t} {s}\n", .{ f.code, f.text });
-        try testing.expectEqual(case[1], c.faults().len);
+        const source = try mem.concat(testing.allocator, u8, &.{ provider, case[0] });
+        defer testing.allocator.free(source);
+        var sample: Sample = undefined;
+        try sample.init(source, .rust2021);
+        defer sample.deinit();
+        errdefer sample.print();
+        try testing.expectEqual(case[1], sample.crate.faults().len);
     }
 }
 
 test "rust.builtin delayed macro definitions respect invocation order, module boundaries and hygiene" {
-    const front = crate;
-    const A = Allocator;
-    const Str = []const u8;
-    const fixture = struct {
-        fn read(_: A, source: Str) anyerror!Str {
-            return source;
-        }
-    };
     const provider =
         \\mod factory {
         \\    macro_rules! provide { () => {
@@ -486,7 +462,7 @@ test "rust.builtin delayed macro definitions respect invocation order, module bo
         \\    pub macro hidden() {macro_rules! fresh {()=>{6}}}
         \\}
     ;
-    for ([_]struct { Str, usize }{
+    for ([_]struct { []const u8, usize }{
         .{
             provider ++
                 "mod consumer {use crate::factory::provide; provide!(); add_item!(); fn read(_:Generated)->u32{fresh!()}}",
@@ -514,54 +490,25 @@ test "rust.builtin delayed macro definitions respect invocation order, module bo
         },
         .{ provider ++ "factory::provide!(); macro_rules! fresh{(later)=>{6}} fn read()->u32{fresh!(later)}", 0 },
     }) |case| {
-        var arena = heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const syms = try a.create(front.Symbols);
-        try syms.init(a);
-        defer syms.deinit();
-        const c = try front.build(a, .{
-            .symbols = syms,
-            .id = @fromBackingInt(0),
-            .name = "sample",
-            .file = case[0],
-            .read = fixture.read,
-            .edition = .rust2021,
-        });
-        try testing.expectEqual(case[1], c.faults().len);
-        for (c.faults()) |fault| try testing.expectEqualStrings("fresh", fault.text);
+        var sample: Sample = undefined;
+        try sample.init(case[0], .rust2021);
+        defer sample.deinit();
+        errdefer sample.print();
+        try testing.expectEqual(case[1], sample.crate.faults().len);
+        for (sample.crate.faults()) |fault| try testing.expectEqualStrings("fresh", fault.text);
     }
 }
 
 test "rust.names a type may be 200 deep" {
-    const front = crate;
-    const fixture = struct {
-        fn read(_: Allocator, source: []const u8) anyerror![]const u8 {
-            return source;
-        }
-    };
-    var arena = heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const syms = try a.create(front.Symbols);
-    try syms.init(a);
-    defer syms.deinit();
     const open: [200][2]u8 = @splat("W<".*);
     const close: [200][2]u8 = @splat(" >".*);
-    const file = try mem.concat(
-        a,
+    const source = try mem.concat(
+        testing.allocator,
         u8,
         &.{ "struct W<T>(T); type A = ", mem.sliceAsBytes(&open), "u8", mem.sliceAsBytes(&close), ";" },
     );
-    const c = try front.build(a, .{
-        .symbols = syms,
-        .id = @fromBackingInt(0),
-        .name = "sample",
-        .file = file,
-        .read = fixture.read,
-        .edition = .rust2021,
-    });
-    try testing.expectEqual(0, c.faults().len);
+    defer testing.allocator.free(source);
+    try expectCodes(source, .rust2021, &.{});
 }
 
 test "rust.names a macro expression in a .bl file can use with before changing edition" {
@@ -664,12 +611,6 @@ test "rust.builtin a generated macro keeps the crate its author wrote through la
 }
 
 test "rust.builtin a macro in a builtin's arguments is the one its call sees" {
-    const front = crate;
-    const fixture = struct {
-        fn read(_: Allocator, source: []const u8) anyerror![]const u8 {
-            return source;
-        }
-    };
     const lib =
         "#[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} #[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} #[rustc_builtin_macro(cfg_select)] macro_rules! pick {()=>{}} #[rustc_builtin_macro(cfg)] macro_rules! on {()=>{}} ";
     for ([_][2][]const u8{
@@ -706,23 +647,14 @@ test "rust.builtin a macro in a builtin's arguments is the one its call sees" {
             "say: UnresolvedEagerMacro",
         },
     }) |case| {
-        var arena = heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const syms = try a.create(front.Symbols);
-        try syms.init(a);
-        defer syms.deinit();
-        const file = try mem.concat(a, u8, &.{ lib, case[0] });
-        const c = try front.build(a, .{
-            .symbols = syms,
-            .id = @fromBackingInt(0),
-            .name = "sample",
-            .file = file,
-            .read = fixture.read,
-            .edition = .rust2021,
-        });
+        const source = try mem.concat(testing.allocator, u8, &.{ lib, case[0] });
+        defer testing.allocator.free(source);
+        var sample: Sample = undefined;
+        try sample.init(source, .rust2021);
+        defer sample.deinit();
+        errdefer sample.print();
         var said: std.ArrayList(u8) = .empty;
-        for (c.faults()) |fault| try said.appendSlice(a, fault.text);
+        for (sample.crate.faults()) |fault| try said.appendSlice(sample.arena.allocator(), fault.text);
         try testing.expectEqualStrings(case[1], said.items);
     }
 }

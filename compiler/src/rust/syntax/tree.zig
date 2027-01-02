@@ -609,6 +609,12 @@ pub const Tree = struct {
         return self.as(.angle_args, args).length.unwrap();
     }
 
+    /// What a macro was given, in parentheses that nobody wrote. Null for any other node.
+    pub fn captured(self: *const Tree, tags: []const tokens.Tag, n: Index) ?Index {
+        if (n == .none or self.tag(n) != .expr_paren or tags[@backingInt(self.token(n))] != .open_none) return null;
+        return self.as(.expr_paren, n).value;
+    }
+
     /// A candidate only. Resolution distinguishes a length binding from a constant.
     pub fn lengthPath(self: *const Tree, n: Index) ?Index {
         if (n == .none or self.tag(n) != .ty_array) return null;

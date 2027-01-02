@@ -468,7 +468,9 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     const outer = if (tr.tag(n) == .arg_const) tr.as(.arg_const, n).value else n;
     try q.expectConst(d, outer, expected);
     if (n != outer) try q.expectConst(d, n, expected);
-    const value = braced(q, d, unparen(tr, outer));
+    // Names record the parameter that a whole constant is, such as `{ N }` or what a macro makes of it.
+    if (q.path(d, outer)) |r| if (r.constParameter(q)) |param| return parameter(q, d, c, param);
+    const value = unparen(tr, outer);
     switch (tr.get(value)) {
         .ty_infer, .expr_infer => return placeholder(q, d, c, value, .const_),
         .lit => return literal(q, d, value, expected, false),
@@ -482,10 +484,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
             if (partial.unresolved == 0 and partial.res == .def) {
                 const target = partial.res.def;
                 switch (q.kind(target)) {
-                    .param_const => {
-                        if (c.generics) |g| return (try params.lookup(q, g, target)) orelse q.fail(d, "E0128");
-                        return q.param(target);
-                    },
+                    .param_const => return parameter(q, d, c, target),
                     .const_ => {
                         return q.types.make(.{ .ct_unevaluated = .{
                             .def = target,
@@ -505,17 +504,9 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = args } });
 }
 
-/// `{ N }` for a parameter is the parameter. Any other block is a constant of its own.
-fn braced(q: anytype, d: Def, n: Index) Index {
-    const tr = &q.source(d).tree;
-    if (n == .none or tr.tag(n) != .block) return n;
-    const block = tr.as(.block, n);
-    const stmts = tr.list(block.stmts);
-    if (block.kind != .plain or block.label != .none or stmts.len != 1 or tr.tag(stmts[0]) != .stmt_expr) return n;
-    const tail = tr.as(.stmt_expr, stmts[0]);
-    if (tail.semi == .yes or tr.tag(tail.value) != .expr_path) return n;
-    const r = q.path(d, tr.as(.expr_path, tail.value).path) orelse return n;
-    return if (r.res == .def and r.unresolved == 0 and q.kind(r.res.def) == .param_const) tail.value else n;
+fn parameter(q: anytype, d: Def, c: *Context, param: Def) Error!ty.Const {
+    if (c.generics) |g| return (try params.lookup(q, g, param)) orelse q.fail(d, "E0128");
+    return q.param(param);
 }
 
 fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!ty.Const {

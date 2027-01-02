@@ -66,12 +66,10 @@ pub fn withBlock(p: *P, n: I) bool {
         .expr_attrs => withBlock(p, p.tree.as(.expr_attrs, n).value),
         // A block that a macro was given as `$e:expr` ends a statement like one written there. A
         // macro call with braces does not.
-        .expr_paren => blk: {
-            const value = p.tree.as(.expr_paren, n).value;
-            break :blk p.tokens.tags[@backingInt(p.tree.token(n))] == .open_none and
-                p.tree.tag(value) != .expr_macro and
-                withBlock(p, value);
-        },
+        .expr_paren => if (p.tree.captured(p.tokens.tags, n)) |value|
+            p.tree.tag(value) != .expr_macro and withBlock(p, value)
+        else
+            false,
         else => false,
     };
 }

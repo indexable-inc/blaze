@@ -429,6 +429,10 @@ fn Builder(comptime Names: type) type {
             return p;
         }
 
+        pub fn resolvedPath(b: *B, res: defs.Res) Error!*const h.Path {
+            return b.pathStore(.{ .base = .{ .res = res }, .args = &.{}, .rest = &.{} });
+        }
+
         pub fn lookup(b: *B, i: I) Error!defs.Partial {
             const p = b.names.path(b.placeOf(i)) orelse return error.UnresolvedPath;
             if (p.res == .err) return error.RefusedName;
@@ -954,12 +958,7 @@ fn Builder(comptime Names: type) type {
                 .pat_never => .never,
                 .pat_bind => |x| blk: {
                     const r = try b.lookup(i);
-                    if (r.res != .local) {
-                        break :blk try b.unit(
-                            i,
-                            try b.pathStore(.{ .base = .{ .res = r.res }, .args = &.{}, .rest = &.{} }),
-                        );
-                    }
+                    if (r.res != .local) break :blk try b.unit(i, try b.resolvedPath(r.res));
                     if (context.look != .moves and x.flags.by_ref) {
                         return error.@"remove `ref` or `ref mut` because the pattern already borrows this binding";
                     }

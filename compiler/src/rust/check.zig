@@ -1345,6 +1345,8 @@ fn numbered(a: A, reason: S) A.Error![]const u16 {
 fn nameCodes(code: defs.Code) []const u16 {
     return switch (code) {
         .syntax,
+        .generic_operation,
+        .generic_discriminant,
         .unresolved_macro,
         .no_rule_matched,
         .recursion_limit,
@@ -1381,6 +1383,7 @@ fn nameCodes(code: defs.Code) []const u16 {
         .no_module => &.{577},
         .unrelated_module => &.{742},
         .dependent_parameter => &.{770},
+        .later_parameter => &.{128},
         .module_arguments => &.{109},
         .needless_visibility => &.{449},
         .parameter_pattern => &.{ 130, 561, 642 },

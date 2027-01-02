@@ -17,6 +17,7 @@ const mem = std.mem;
 const testing = std.testing;
 const Input = union(enum) { format: format.Input, assembly: assembly.Input };
 const proc = @import("../proc.zig");
+const known = @import("../../symbols.zig").known;
 pub const Included = struct { file: Str, source: Str };
 const Diagnostic = struct { owner: ids.Crate, name: ids.Symbol };
 pub const State = struct {
@@ -558,9 +559,14 @@ pub fn pattern(a: A, v: tt.View, start: u32, end: u32) !Tokens {
 
 pub fn expression(c: *Crate, p: Place, x: @FieldType(tree.Node, "expr_builtin")) !?Place {
     const v = c.view(p.buffer);
-    if (c.builtins.diagnostics.direct_constants.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) }) or
-        c.builtins.inputs.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) }))
-    {
+    const called: ids.Span = .{ .buffer = p.buffer, .token = @backingInt(x.name) };
+    const direct = c.builtins.diagnostics.direct_constants.contains(called);
+    // rustc asks the crate itself: `allow_internal_unstable` on the macro around the call changes nothing.
+    if (direct and !c.enables(known("gca_min_const_items"))) {
+        try c.fault(p, .feature_gate, "gca_min_const_items");
+        return null;
+    }
+    if (direct or c.builtins.inputs.contains(called)) {
         const operands = try slice(c.work, v, @backingInt(x.args.start), @backingInt(x.args.end));
         return try c.parse(try tt.index(c.work, c.symbols, operands, p.buffer), "", .{ .call = p }, .whole_expr);
     }

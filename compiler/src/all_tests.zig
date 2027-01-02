@@ -276,6 +276,7 @@ comptime {
     _ = @import("rust/names/builtin/scope.zig");
     _ = @import("rust/names/builtin/special.zig");
     _ = @import("rust/names/cfg.zig");
+    _ = @import("rust/names/const_generics.zig");
     _ = @import("rust/names/crate.zig");
     _ = @import("rust/names/defs.zig");
     _ = @import("rust/names/files.zig");
