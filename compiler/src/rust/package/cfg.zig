@@ -253,7 +253,7 @@ const wasm = [_]S{
     "target_pointer_width=\"32\"",
     "target_vendor=\"unknown\"",
 };
-const platforms = [_]struct { triple: S, cfg: []const S }{
+pub const platforms = [_]struct { triple: S, cfg: []const S }{
     .{ .triple = "aarch64-apple-darwin", .cfg = &(common ++ unwinds ++ native ++ apple ++ [_]S{
         "target_arch=\"aarch64\"",
         "target_feature=\"aes\"",

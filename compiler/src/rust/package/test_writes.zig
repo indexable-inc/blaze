@@ -21,13 +21,13 @@ const mem = std.mem;
 
 /// The packages whose tests run, with where these write, by absolute paths. `why` says what is wrong with a name.
 pub fn settle(a: A, io: Io, root: S, from: enum { cargo, project }, nodes: []m.Node, why: *S) !void {
+    const real = try Io.Dir.cwd().realPathFileAlloc(io, root, a);
     for (nodes) |*n| {
         const names = n.pkg.wanted_test_writes;
         if (!n.root) continue;
         // Only a member of a project gets here with names. A Cargo package can claim a workspace that has no such
         // member.
         if (from == .cargo and !try workspace.isMember(a, io, root, n.pkg.dir)) continue;
-        const real = try Io.Dir.cwd().realPathFileAlloc(io, root, a);
         const found = try a.alloc(S, names.len);
         for (names, found) |name, *to| {
             to.* = try fs.path.resolve(a, &.{ real, name });

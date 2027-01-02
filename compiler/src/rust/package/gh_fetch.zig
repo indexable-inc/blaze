@@ -75,6 +75,7 @@ fn git(a: A, io: Io, env: *const process.Environ.Map, w: *Io.Writer, args: []con
     }) catch |err| {
         if (err == error.FileNotFound) {
             try w.writeAll("git is not installed, and packages of GitHub are fetched with it\n");
+            return error.NotFetched;
         }
         return err;
     };

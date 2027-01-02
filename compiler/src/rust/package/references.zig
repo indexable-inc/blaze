@@ -13,22 +13,32 @@ const path = std.fs.path;
 const Tag = lexer.TokenTag;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
+const heap = std.heap;
 
 fn eq(x: S, y: S) bool {
     return mem.eql(u8, x, y);
 }
 
 pub const Place = struct {
-    file: S = "",
-    bytes: S = "",
-    at: u32 = 0,
+    file: S,
+    line: usize,
 
     pub fn format(p: Place, w: *Io.Writer) Io.Writer.Error!void {
         // A person sees `/` on every system.
         var parts = mem.splitScalar(u8, p.file, path.sep);
         try w.writeAll(parts.first());
         while (parts.next()) |part| try w.print("/{s}", .{part});
-        try w.print(":{d}", .{1 + mem.count(u8, p.bytes[0..p.at], "\n")});
+        try w.print(":{d}", .{p.line});
+    }
+};
+/// A place while its source is at hand. Only the few that are of another package are worth a count of lines.
+const Use = struct {
+    file: S = "",
+    bytes: S = "",
+    at: u32 = 0,
+
+    fn place(u: Use) Place {
+        return .{ .file = u.file, .line = 1 + mem.count(u8, u.bytes[0..u.at], "\n") };
     }
 };
 /// Each name with the first place that uses it.
@@ -64,15 +74,69 @@ fn enter(reader: ?Reader) ?Reader {
     return current;
 }
 
-/// The names in `files`, each the root of a crate of the package in `dir`, as compiled under `flags`.
-pub fn of(a: A, io: Io, reach: Reach, dir: S, files: []const S, flags: []const S) !Result {
-    const reader: Reader = .{ .io = io, .reach = reach };
+/// The conditions of a source and their answers. Nothing else of the flags changes what is read.
+const Asked = std.StringArrayHashMapUnmanaged(bool);
+
+fn isOn(condition: S, flags: []const S) bool {
+    // A condition that is not understood is reported where the crate is read.
+    return cfg.holds(condition, flags) catch true;
+}
+
+/// Reads a package again only for flags that change the answer to one of its conditions. For many sets of flags over
+/// sources that do not change meanwhile.
+pub const Scans = struct {
+    /// Holds the results. The sources are not kept.
+    a: A,
+    known: std.StringHashMapUnmanaged(ArrayList(Scan)) = .empty,
+
+    const Scan = struct { asked: Asked, result: Result };
+
+    pub fn of(s: *Scans, io: Io, workspace: ?S, dir: S, files: []const S, flags: []const S) !Result {
+        const a = s.a;
+        const key = try mem.join(a, "\x00", &.{ workspace orelse "", dir, try mem.join(a, "\x00", files) });
+        const slot = try s.known.getOrPut(a, key);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        next: for (slot.value_ptr.items) |scan| {
+            for (scan.asked.keys(), scan.asked.values()) |condition, answer| {
+                if (isOn(condition, flags) != answer) continue :next;
+            }
+            return scan.result;
+        }
+        var scratch: heap.ArenaAllocator = .init(heap.page_allocator);
+        defer scratch.deinit();
+        var asked: Asked = .empty;
+        const read = try collect(scratch.allocator(), io, workspace, dir, files, flags, &asked);
+        var kept: Scan = .{ .asked = .empty, .result = .{ .proc_macro = read.proc_macro } };
+        for (asked.keys(), asked.values()) |condition, answer| {
+            try kept.asked.put(a, try a.dupe(u8, condition), answer);
+        }
+        for (read.names.keys(), read.names.values()) |name, place| {
+            try kept.result.names.put(a, try a.dupe(u8, name), .{
+                .file = try a.dupe(u8, place.file),
+                .line = place.line,
+            });
+        }
+        try slot.value_ptr.append(a, kept);
+        return kept.result;
+    }
+};
+
+/// The names in `files`, each the root of a crate of the package in `dir`, as compiled under `flags`. The package may
+/// name files in `workspace`, a canonical directory. See `Reach`.
+pub fn of(a: A, io: Io, workspace: ?S, dir: S, files: []const S, flags: []const S) !Result {
+    var asked: Asked = .empty;
+    return collect(a, io, workspace, dir, files, flags, &asked);
+}
+
+fn collect(a: A, io: Io, workspace: ?S, dir: S, files: []const S, flags: []const S, asked: *Asked) !Result {
+    const own = try Io.Dir.cwd().realPathFileAlloc(io, dir, a);
+    const reader: Reader = .{ .io = io, .reach = .{ .dirs = &.{own}, .workspace = workspace } };
     const previous = enter(reader);
     defer _ = enter(previous);
     var out: Result = .{};
     for (files) |entry| {
         const file = try path.join(a, &.{ dir, entry });
-        var walk: Walk = .{ .a = a, .reader = reader, .flags = flags };
+        var walk: Walk = .{ .a = a, .reader = reader, .flags = flags, .asked = asked };
         const root = try walk.scope(null, true);
         try walk.file(file, try Reader.read(a, file), .root(file), root, 0);
         try walk.finish(&out.names);
@@ -99,9 +163,10 @@ const Walk = struct {
     a: A,
     reader: Reader,
     flags: []const S,
+    asked: *Asked,
     scopes: ArrayList(Scope) = .empty,
     declared: std.HashMapUnmanaged(Key, Declared, Keys, 80) = .empty,
-    used: std.ArrayHashMapUnmanaged(Key, Place, struct {
+    used: std.ArrayHashMapUnmanaged(Key, Use, struct {
         pub fn hash(_: @This(), k: Key) u32 {
             return @truncate(Keys.hash(.{}, k));
         }
@@ -111,8 +176,16 @@ const Walk = struct {
         }
     }, true) = .empty,
     /// Named from the root of all crates, as in `::json` and `extern crate json`.
-    absolute: Names = .empty,
+    absolute: std.StringArrayHashMapUnmanaged(Use) = .empty,
     proc_macro: bool = false,
+
+    /// `condition` goes on to what ends it in the source, the bracket or for `cfg_attr` a comma and the rest. See
+    /// `cfg.holds`.
+    fn on(w: *Walk, condition: S) !bool {
+        const slot = try w.asked.getOrPut(w.a, condition);
+        if (!slot.found_existing) slot.value_ptr.* = isOn(condition, w.flags);
+        return slot.value_ptr.*;
+    }
 
     fn scope(w: *Walk, parent: ?usize, module: bool) !usize {
         try w.scopes.append(w.a, .{ .parent = parent, .module = module });
@@ -140,10 +213,12 @@ const Walk = struct {
     }
 
     fn finish(w: *Walk, out: *Names) !void {
-        for (w.absolute.keys(), w.absolute.values()) |name, at| _ = try out.getOrPutValue(w.a, name, at);
+        for (w.absolute.keys(), w.absolute.values()) |name, at| {
+            _ = try out.getOrPutValue(w.a, name, at.place());
+        }
         for (w.used.keys(), w.used.values()) |use, at| {
             if (!w.local(use.scope, use.name)) {
-                _ = try out.getOrPutValue(w.a, use.name, at);
+                _ = try out.getOrPutValue(w.a, use.name, at.place());
             }
         }
     }
@@ -390,8 +465,7 @@ const Source = struct {
                     if (tags[open + 2] == .l_paren and tags[open + 3] != .eof) {
                         const attr = s.is(open + 1, "cfg_attr");
                         if (attr or s.is(open + 1, "cfg")) {
-                            // A condition that is not understood is reported where the crate is read.
-                            const yes = cfg.holds(s.bytes[s.starts[open + 3]..s.starts[end - 1]], w.flags) catch true;
+                            const yes = try w.on(s.bytes[s.starts[open + 3]..s.starts[end - 1]]);
                             if (attr) {
                                 if (yes) {
                                     for (open + 3..end) |j| {
@@ -406,9 +480,7 @@ const Source = struct {
                         }
                     }
                     if (!inner and s.is(open + 1, "test") and tags[open + 2] == .r_bracket) {
-                        i = if (for (w.flags) |flag| {
-                            if (eq(flag, "test")) break true;
-                        } else false) end else s.afterItem(end);
+                        i = if (try w.on("test)")) end else s.afterItem(end);
                         continue;
                     }
                     if (s.is(open + 1, "path") and tags[open + 2] == .eq) {
@@ -495,14 +567,7 @@ const Source = struct {
 };
 
 fn expectNames(a: A, io: Io, dir: S, flags: []const S, want: []const S) !void {
-    const got = (try of(
-        a,
-        io,
-        .{ .dirs = &.{try Io.Dir.cwd().realPathFileAlloc(io, dir, a)} },
-        dir,
-        &.{"lib.rs"},
-        flags,
-    )).names.keys();
+    const got = (try of(a, io, null, dir, &.{"lib.rs"}, flags)).names.keys();
     for (want) |name| {
         for (got) |x| {
             if (eq(x, name)) break;
@@ -523,7 +588,7 @@ fn expectNames(a: A, io: Io, dir: S, flags: []const S, want: []const S) !void {
 
 test "rust.package references leave out what the crate declares and what its conditions drop" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -566,7 +631,7 @@ test "rust.package references leave out what the crate declares and what its con
 
 test "rust.package references know a crate of macros by its exports" {
     const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
@@ -577,6 +642,38 @@ test "rust.package references know a crate of macros by its exports" {
     });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "plain.rs", .data = "fn f(x: proc_macro::TokenStream) {}" });
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try t.expect((try of(a, t.io, .{ .dirs = &.{root} }, root, &.{"macros.rs"}, &.{})).proc_macro);
-    try t.expect(!(try of(a, t.io, .{ .dirs = &.{root} }, root, &.{"plain.rs"}, &.{})).proc_macro);
+    try t.expect((try of(a, t.io, null, root, &.{"macros.rs"}, &.{})).proc_macro);
+    try t.expect(!(try of(a, t.io, null, root, &.{"plain.rs"}, &.{})).proc_macro);
+}
+
+test "rust.package references of many conditions are those of each, and a source is read once for each answer" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data =
+        \\#[cfg(windows)] use win::a;
+        \\#[cfg_attr(unix, path = "sys.rs")] mod other;
+        \\#[test] fn f() { tested::b(); }
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "other.rs", .data = "use plain::c;" });
+    // It is asked only where the module is read.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sys.rs", .data = "#[cfg(feature = \"x\")] use posix::d;" });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var scans: Scans = .{ .a = a };
+    const sets = [_][]const S{
+        &.{"windows"},                    &.{"unix"}, &.{ "unix", "test" }, &.{ "unix", "feature=\"x\"" },
+        &.{ "unix", "debug_assertions" }, &.{},
+    };
+    for (sets) |flags| {
+        const want = try of(a, t.io, null, root, &.{"lib.rs"}, flags);
+        const got = try scans.of(t.io, null, root, &.{"lib.rs"}, flags);
+        try t.expectEqualDeep(want.names.keys(), got.names.keys());
+        try t.expectEqualDeep(want.names.values(), got.names.values());
+    }
+    try tmp.dir.deleteFile(t.io, "lib.rs");
+    for (sets) |flags| _ = try scans.of(t.io, null, root, &.{"lib.rs"}, flags);
+    try t.expectError(error.FileNotFound, scans.of(t.io, null, root, &.{"lib.rs"}, &.{ "windows", "test" }));
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 pub const S = []const u8;
 pub const Edition = @import("../ids.zig").Edition;
+const mem = std.mem;
 pub const Patch = struct {
     package: S,
     source: union(enum) { path: S, git },
@@ -37,8 +38,8 @@ pub const overflowing_lint = "overflowing_literals";
 
 /// A Rust error level that a successful check cannot currently promise to enforce.
 pub fn uncheckedLint(name: S, level: S) bool {
-    return (std.mem.eql(u8, level, "deny") or std.mem.eql(u8, level, "forbid")) and
-        !std.mem.eql(u8, name, overflowing_lint);
+    return (mem.eql(u8, level, "deny") or mem.eql(u8, level, "forbid")) and
+        !mem.eql(u8, name, overflowing_lint);
 }
 
 /// What is said of a number that its type cannot hold by Rust's lint `overflowing_literals`.
@@ -119,6 +120,18 @@ pub const machine: S = switch (builtin.os.tag) {
     .windows => if (builtin.cpu.arch == .x86_64) "x86_64-pc-windows-msvc" else "aarch64-apple-darwin",
     else => "aarch64-apple-darwin",
 };
+/// Every value that `machine` can have.
+pub const machines = [_]S{
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+};
+comptime {
+    std.debug.assert(for (machines) |x| {
+        if (mem.eql(u8, x, machine)) break true;
+    } else false);
+}
 pub const Options = struct {
     use_lock: bool = true,
     /// Neither has a default: a wrong one goes unnoticed on the machine that it names.

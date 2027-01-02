@@ -2,6 +2,8 @@
 //! package. Resolve that shorthand once. The index may contain newer versions.
 const std = @import("std");
 const manifest = @import("manifest.zig");
+const semver = @import("semver.zig");
+const Record = @import("index.zig").Record;
 const S = @import("model.zig").S;
 const A = std.mem.Allocator;
 const math = std.math;
@@ -81,6 +83,9 @@ pub const Lock = struct {
     registry: Index = .empty,
     local: Index = .empty,
     edges: std.AutoHashMapUnmanaged(Edge, void) = .empty,
+    /// Nothing else from outside the project may be chosen. A Cargo.lock only says what is preferred, blaze.lock says
+    /// all, and `registry` then has its rows from Git too.
+    only: bool = false,
 
     pub fn gitPin(self: *const Lock, name: S, source: S) !GitPin {
         var found: ?GitPin = null;
@@ -104,6 +109,24 @@ pub const Lock = struct {
             }
         }
         return error.MissingGitPin;
+    }
+
+    /// Whether some version of `name` may be chosen, before anything asks the index for it.
+    pub fn allows(self: *const Lock, name: S) bool {
+        if (!self.only) return true;
+        var ids = self.registry.keyIterator();
+        return while (ids.next()) |id| {
+            if (mem.eql(u8, id.name, name)) break true;
+        } else false;
+    }
+
+    /// Whether a pinned `version` is of the registry, but its index here has only `records`. A pin from Git has its
+    /// source there, and a crate that lies in the project has no row in any index.
+    pub fn unknown(version: S, records: []const Record) ?semver.Version {
+        const parsed = semver.Version.parse(version) catch return null;
+        return for (records) |r| {
+            if (r.line.len == 0 or mem.eql(u8, r.text, version)) break null;
+        } else parsed;
     }
 
     pub fn contains(self: *const Lock, name: S, version: S) bool {

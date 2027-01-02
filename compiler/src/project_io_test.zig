@@ -6,7 +6,6 @@ const check = @import("store/fail_io.zig").check;
 const Failure = @import("store/fail_io.zig").Failure;
 const graph = @import("rust/package/mod.zig");
 const lock = @import("rust/package/project_lock.zig");
-const Package = @import("rust/package/model.zig").Package;
 const heap = std.heap;
 
 const manifest = "name: \"example\"";
@@ -77,18 +76,18 @@ fn writeLock(io: Io, failure: ?Failure) !void {
     const dir = try tmp.dir.realPathFileAlloc(t.io, dep, a);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "blaze.lock", .data = old });
     // A failed second write must not publish a valid-looking subset.
-    const deps = [_]Package{
+    const deps = [_]lock.Pin{
         .{ .dir = dir, .name = dep, .version = "1.0.0" },
         .{ .dir = dir, .name = "other", .version = "2.0.0" },
     };
-    var why: []const u8 = "";
-    const result = lock.sync(a, io, root, &deps, true, false, &why);
+    const result = lock.write(a, io, root, &deps);
     if (failure) |f| {
         try t.expectError(f.err, result);
         try t.expectEqualStrings(old, try tmp.dir.readFileAlloc(t.io, "blaze.lock", a, .limited(1024)));
     } else {
         try result;
-        try lock.sync(a, t.io, root, &deps, false, false, &why);
+        var why: []const u8 = "";
+        try lock.check(a, t.io, root, &deps, &why);
     }
 }
 

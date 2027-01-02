@@ -298,6 +298,7 @@ comptime {
     _ = @import("rust/package/corpus.zig");
     _ = @import("rust/package/discover.zig");
     _ = @import("rust/package/environment.zig");
+    _ = @import("rust/package/failure.zig");
     _ = @import("rust/package/features.zig");
     _ = @import("rust/package/fetch.zig");
     _ = @import("rust/package/from_cargo.zig");
@@ -312,11 +313,14 @@ comptime {
     _ = @import("rust/package/package_source.zig");
     _ = @import("rust/package/profile.zig");
     _ = @import("rust/package/project.zig");
+    _ = @import("rust/package/project_call_test.zig");
     _ = @import("rust/package/project_file.zig");
     _ = @import("rust/package/project_lock.zig");
+    _ = @import("rust/package/project_platforms_test.zig");
     _ = @import("rust/package/reach.zig");
     _ = @import("rust/package/references.zig");
     _ = @import("rust/package/semver.zig");
+    _ = @import("rust/package/solve.zig");
     _ = @import("rust/package/targets.zig");
     _ = @import("rust/package/test_writes.zig");
     _ = @import("rust/package/toml.zig");
