@@ -6,6 +6,7 @@ const scan = @import("lex_scan.zig");
 const ids = @import("../ids.zig");
 const symbols = @import("../symbols.zig");
 const tokens = @import("tokens.zig");
+const paths = @import("../paths.zig");
 const Tag = tokens.Tag;
 const A = std.mem.Allocator;
 const mem = std.mem;
@@ -128,17 +129,34 @@ pub fn lex(
     bytes: []const u8,
     edition: ids.Edition,
 ) (A.Error || error{SourceTooLarge})!tokens.Tokens {
-    return lexInto(a, a, syms, bytes, edition, .spelled);
+    return lexBuffer(a, a, syms, bytes, edition, .spelled, false);
 }
+
+pub const File = struct {
+    path: []const u8,
+    bytes: []const u8,
+    edition: ids.Edition,
+    docs: Docs = .spelled,
+};
 
 /// The columns live in `keep`, written once. `scratch` holds the raw tokens.
 pub fn lexInto(
     keep: A,
     scratch: A,
     syms: *symbols.Symbols,
+    file: File,
+) (A.Error || error{SourceTooLarge})!tokens.Tokens {
+    return lexBuffer(keep, scratch, syms, file.bytes, file.edition, file.docs, paths.isBlazeFile(file.path));
+}
+
+fn lexBuffer(
+    keep: A,
+    scratch: A,
+    syms: *symbols.Symbols,
     bytes: []const u8,
     edition: ids.Edition,
     docs: Docs,
+    blaze_file: bool,
 ) (A.Error || error{SourceTooLarge})!tokens.Tokens {
     if (bytes.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
     var result = try lexer.lex(scratch, bytes);
@@ -189,6 +207,7 @@ pub fn lexInto(
         .text = .{ .all = c.text[0..c.n] },
         .starts = near,
         .edition = edition,
+        .origin = .{ .file = .{ .blaze_file = blaze_file } },
     };
 }
 

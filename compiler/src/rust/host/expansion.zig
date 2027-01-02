@@ -6,8 +6,20 @@ const tt = @import("../names/tt.zig");
 const names = @import("../names/crate.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const ids = @import("../ids.zig");
+const macros = @import("macros.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
+
+/// The defining crate supplies the edition and the file that defines the macro supplies its language.
+pub fn siteOf(c: *const names.Crate, macro: macros.Registered, site: Tokens.Origin) Tokens.Origin {
+    var out = site;
+    out.capture.variable = .none;
+    out.joint = false;
+    out.provenance = .invocation;
+    out.edition = c.home(macro.def).options.edition;
+    out.blaze_file = macro.blaze_file;
+    return out;
+}
 
 const TokenTag = @import("../syntax/tokens.zig").Tag;
 const scan = @import("../syntax/lex_scan.zig");
@@ -33,8 +45,15 @@ pub fn allOrigins(
     const out = try a.alloc(Tokens.Origin, sent.len + derived.len);
     @memcpy(out[0..sent.len], sent);
     for (out[sent.len..], derived) |*o, d| {
+        const place = try originFor(sent, d.place);
         const context = try originFor(sent, d.context);
-        o.* = .{ .span = (try originFor(sent, d.place)).span, .context = context.context, .edition = context.edition };
+        o.* = .{
+            .span = place.span,
+            .provenance = place.provenance,
+            .context = context.context,
+            .edition = context.edition,
+            .blaze_file = context.blaze_file,
+        };
     }
     return out;
 }
@@ -138,14 +157,14 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                     if (from[written].context == .root) return error.UnboundMacroCrate;
                     tags[written] = .kw_crate;
                     text[written] = try symbols.intern("crate");
-                    from[written].dollar = true;
+                    from[written].capture.dollar = true;
                     continue;
                 }
                 const tag = try identifier(v.symbol);
                 // Only `$crate` names the crate of its macro.
                 if (tag == .kw_crate) {
                     from[written].context = .root;
-                    from[written].dollar = false;
+                    from[written].capture.dollar = false;
                 }
                 tags[written] = switch (v.prefix) {
                     .normal => tag,
@@ -218,7 +237,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
             .group => |g| {
                 const origin = try originFor(spans, g.open);
                 var group = g;
-                if (g.delimiter == .fragment and origin.wrap == .forward and consumed > arguments) {
+                if (g.delimiter == .fragment and origin.capture.wrap == .forward and consumed > arguments) {
                     group.delimiter = .none;
                 }
                 try stack.push(group, consumed, count);
@@ -267,6 +286,7 @@ test "rust.host literal spellings and joint operator origins" {
     const origin = Tokens.Origin{
         .context = .root,
         .edition = .rust2021,
+        .blaze_file = false,
         .span = .{ .buffer = @fromBackingInt(0), .token = 34 },
     };
     const id: b.Span = @fromBackingInt(1);
@@ -333,10 +353,11 @@ test "rust.host a parser sees through the groups that a program made or handed b
     const root = Tokens.Origin{
         .context = .root,
         .edition = .rust2021,
+        .blaze_file = false,
         .span = .{ .buffer = @fromBackingInt(0), .token = 0 },
     };
     var forward = root;
-    forward.wrap = .forward;
+    forward.capture.wrap = .forward;
     const Way = enum { untouched, rebuilt };
     // Braces of the source stand for `$e:expr`, or for `$v:vis` if `forward`.
     for ([_]struct { Way, bool, S, []const TokenTag }{
@@ -404,6 +425,94 @@ test "rust.host a parser sees through the groups that a program made or handed b
     }
 }
 
+test "rust.host a macro crate is the writer of what its macros make" {
+    const t = std.testing;
+    const files = struct {
+        const definition = "#[proc_macro] pub fn inspect() {}";
+        const include =
+            \\#[rustc_builtin_macro(include)] macro_rules! include { () => {} }
+            \\include!("macros.bl");
+        ;
+
+        fn read(_: A, file: S) !S {
+            if (mem.eql(u8, file, "macros.bl")) {
+                return "macro_rules! declare { () => { " ++ definition ++ " } } declare!();";
+            }
+            return error.FileNotFound;
+        }
+    };
+    for ([_]struct { edition: ids.Edition, file: S, source: S, blaze: bool }{
+        .{ .edition = .rust2018, .file = "lib.rs", .source = files.definition, .blaze = false },
+        .{ .edition = .rust2021, .file = "lib.bl", .source = files.definition, .blaze = true },
+        .{ .edition = .rust2018, .file = "lib.rs", .source = files.include, .blaze = true },
+    }) |maker| {
+        var arena = heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const symbols = try a.create(tt.Symbols);
+        try symbols.init(a);
+        const lib = try names.build(a, .{
+            .symbols = symbols,
+            .id = @fromBackingInt(0),
+            .name = "lib",
+            .file = maker.file,
+            .source = maker.source,
+            .read = files.read,
+            .edition = maker.edition,
+        });
+        try t.expectEqual(0, lib.faults().len);
+        const declarations = try macros.face(a, &lib);
+        const face = try names.build(a, declarations.options(.{
+            .symbols = symbols,
+            .id = @fromBackingInt(1),
+            .name = "lib",
+            .file = maker.file,
+            .read = files.read,
+            .edition = maker.edition,
+        }));
+        try t.expectEqual(0, face.faults().len);
+        for ([_]*const names.Crate{ &lib, &face }) |writer| {
+            try expectWriter(a, writer, maker.blaze, maker.edition);
+        }
+    }
+}
+
+fn expectWriter(a: A, writer: *const names.Crate, blaze: bool, edition: ids.Edition) !void {
+    const t = std.testing;
+    const list = try macros.registered(a, writer);
+    try t.expectEqual(1, list.len);
+    const name = try writer.intern("inspect");
+    try t.expectEqual(list[0].def, writer.lookup(writer.table.root, .macros, name).?.def);
+    const deps = [_]names.Dependency{.{ .name = "lib", .crate = writer }};
+    for ([_]bool{ false, true }) |caller_blaze| {
+        const caller = try names.build(a, .{
+            .symbols = writer.symbols,
+            .id = @fromBackingInt(2),
+            .name = "caller",
+            .file = if (caller_blaze) "main.bl" else "main.rs",
+            .source = "pub use lib::inspect;",
+            .read = writer.options.read,
+            .edition = .rust2024,
+            .deps = &deps,
+        });
+        try t.expectEqual(0, caller.faults().len);
+        try t.expectEqual(list[0].def, caller.lookup(caller.table.root, .macros, name).?.def);
+        const got = siteOf(&caller, list[0], .{
+            .context = .root,
+            .span = .{ .buffer = @fromBackingInt(3), .token = 4 },
+            .edition = caller.options.edition,
+            .joint = true,
+            .blaze_file = caller_blaze,
+            .capture = .{ .variable = @fromBackingInt(1) },
+        });
+        try t.expectEqual(blaze, got.blaze_file);
+        try t.expectEqual(edition, got.edition);
+        try t.expectEqual(4, got.span.token);
+        try t.expect(!got.joint);
+        try t.expectEqual(.none, got.capture.variable);
+    }
+}
+
 test "rust.host $crate keeps its macro, and a written crate has none" {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
@@ -414,10 +523,13 @@ test "rust.host $crate keeps its macro, and a written crate has none" {
     const root = Tokens.Origin{
         .context = .root,
         .edition = .rust2021,
+        .blaze_file = false,
         .span = .{ .buffer = @fromBackingInt(0), .token = 0 },
     };
     var made = root;
     made.context = @fromBackingInt(7);
+    made.blaze_file = true;
+    made.provenance = .definition;
     made.span.token = 1;
     const word = try symbols.intern("crate");
     const view = try tt.index(
@@ -457,10 +569,20 @@ test "rust.host $crate keeps its macro, and a written crate has none" {
     const both = try allOrigins(
         a,
         &.{ root, made },
-        &.{.{ .place = @fromBackingInt(1), .end = @fromBackingInt(1), .context = @fromBackingInt(2) }},
+        &.{
+            .{ .place = @fromBackingInt(1), .end = @fromBackingInt(1), .context = @fromBackingInt(2) },
+            .{ .place = @fromBackingInt(2), .end = @fromBackingInt(2), .context = @fromBackingInt(1) },
+        },
     );
     try t.expectEqual(made.context, both[2].context);
+    try t.expect(both[2].blaze_file);
     try t.expectEqual(root.span, both[2].span);
+    try t.expectEqual(.source, both[2].provenance);
+    try t.expect(both[2].followsSpan());
+    try t.expectEqual(ids.Context.root, both[3].context);
+    try t.expectEqual(made.span, both[3].span);
+    try t.expectEqual(.definition, both[3].provenance);
+    try t.expect(!both[3].followsSpan());
 }
 
 pub fn checkGenerated(a: A, frames: []const S) !void {
@@ -639,6 +761,7 @@ test "rust.host compiler token ranges round trip groups, suffixes, lifetimes and
         const token: u32 = @intCast(i);
         span.* = .{ .token = @fromBackingInt(token + 1), .entire = @fromBackingInt(token + 1) };
         origin.* = view.origin(token);
+        origin.capture.variable = @fromBackingInt(@as(u26, @intCast(i + 1)));
     }
     var storage: [2048]u8 = undefined;
     try t.expectError(error.InvalidMacroRange, input(&storage, view, 0, spans[0 .. n - 1]));
@@ -649,6 +772,7 @@ test "rust.host compiler token ranges round trip groups, suffixes, lifetimes and
     for (origins, 0..) |want, i| {
         const got = out.origin.at(i);
         try t.expectEqualDeep(want.span, got.span);
+        try t.expectEqual(want.capture.variable, got.capture.variable);
         try t.expectEqualStrings(symbols.get(view.tokens.text.at(i)), symbols.get(out.text.at(i)));
     }
 }

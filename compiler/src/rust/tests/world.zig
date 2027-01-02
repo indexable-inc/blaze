@@ -1116,12 +1116,11 @@ test "rust.world sample dot accesses" {
         for (header_row.get("files").?.array.items) |file| {
             const name = file.object.get("path").?.string;
             const src = try dir.readFileAlloc(io, name, a, .limited(16 << 20));
-            const tokens = try @import("../syntax/source.zig").lex(
-                a,
-                symbols,
-                src,
-                .fromString(header_row.get("edition").?.string),
-            );
+            const tokens = try @import("../syntax/source.zig").lexInto(a, a, symbols, .{
+                .path = name,
+                .bytes = src,
+                .edition = .fromString(header_row.get("edition").?.string),
+            });
             const marks = try a.alloc(Cause, src.len);
             @memset(marks, .other);
             const Label = struct { checked: bool = false, refs: u16 = 0, end: u32 = 0, short: bool = false };

@@ -97,7 +97,7 @@ fn discover(a: A, unit: graph.Unit, read: modules.Read) ![]const Change {
         const temp = arena.allocator();
         const symbols = try temp.create(tt.Symbols);
         try symbols.init(temp);
-        const v = try tt.lex(temp, symbols, source, unit.edition);
+        const v = try tt.lexInto(temp, temp, symbols, .{ .path = file, .bytes = source, .edition = unit.edition });
         const parsed = try @import("../rust/syntax/parse.zig").parseFull(temp, &v.tokens);
         const t = &parsed.tree;
         if (t.faults().len != 0) return error.InvalidSource;

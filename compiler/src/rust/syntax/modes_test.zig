@@ -40,6 +40,7 @@ const Fixture = struct {
             .context = .root,
             .span = .{ .buffer = @fromBackingInt(0), .token = @intCast(i) },
             .edition = if (std.mem.findScalar(usize, places, i) == null) edition else other,
+            .blaze_file = false,
         };
         tokens.origin = .{ .loose = origins };
         return self.parse(tokens, entry, refusal);

@@ -61,9 +61,16 @@ pub const Context = enum(u32) { root = 0, _ };
 /// `root` when the template is of another crate, whose contexts mean nothing here.
 pub const Mark = struct { macro: Def, written: Context = .root };
 
-/// Where a token came from. Expanded tokens keep the span they had in the
-/// macro definition or the call.
-pub const Span = struct { buffer: Buffer, token: u32 };
+/// A token in one crate. `Tokens.Provenance` says what an expansion uses this span for.
+pub const Span = struct {
+    buffer: Buffer,
+    token: u32,
+
+    /// Whether this span is in a buffer made before `buffer`.
+    pub fn olderThan(self: Span, buffer: Buffer) bool {
+        return @backingInt(self.buffer) < @backingInt(buffer);
+    }
+};
 
 pub const Edition = @import("edition.zig").Edition;
 

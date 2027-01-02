@@ -75,6 +75,8 @@ pub const Options = struct {
     /// It is to run, so it needs a `main`.
     program: bool = false,
     proc_macro_target: bool = false,
+    /// For declarations of another system's macros, whether each writer used Blaze, in registration order.
+    face_writers: ?[]const bool = null,
     /// What `file!()` and `Location` print for a file below a directory. Null prints the path as it was read.
     printed: ?Printed = null,
     deps: []const Dependency = &.{},
@@ -254,6 +256,8 @@ pub const Crate = struct {
     sites: List(Snapshot) = .empty,
     history: Map(Key, List(Change)) = .empty,
     contexts: List(ids.Mark) = .empty,
+    /// The invocation and context of each variable named by a token, also after a body edit.
+    variables: List(Tokens.Origin) = .empty,
     /// Valid only while the crate is being built.
     macros: proc_mod.State = .{},
     /// While the body of a function is replaced in a crate that is done.
@@ -471,7 +475,7 @@ pub const Crate = struct {
     /// Everything in our language may change, so a `.bl` crate names no feature: it may use whatever a feature allows.
     /// What changes the meaning of code that is right without it belongs to the form of the crate and is still named.
     pub fn enables(c: *const Crate, feature: Symbol) bool {
-        if (c.options.edition.isBlaze() or mem.endsWith(u8, c.options.file, ".bl")) {
+        if (c.options.edition.isBlaze() or paths.isBlazeFile(c.options.file)) {
             const name = c.text(feature);
             for (meanings) |m| {
                 if (mem.eql(u8, name, m)) break;
@@ -546,14 +550,43 @@ pub const Crate = struct {
         return c.diagnostics.items;
     }
 
+    /// The nearest include supplies the file, but all calls count toward the recursion limit.
+    pub fn enclosingFile(
+        c: *const Crate,
+        buffer: ids.Buffer,
+    ) error{ExpansionTraceOrder}!struct { file: Str, depth: u32 } {
+        var at = buffer;
+        var before = c.sources().len;
+        var included: ?Str = null;
+        var depth: u32 = 0;
+        while (@backingInt(at) < before) {
+            before = @backingInt(at);
+            switch (c.sources()[before].from) {
+                .file => |file| return .{ .file = included orelse file, .depth = depth },
+                .call => |call| {
+                    if (included == null) {
+                        if (c.texts.getPtr(at)) |text_| included = text_.file;
+                    }
+                    depth += 1;
+                    at = call.buffer;
+                },
+            }
+        }
+        return error.ExpansionTraceOrder;
+    }
+
     /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro
     /// adds is at its call, which another macro can have added in turn.
+    /// `added`: the walk reached a call, so the token stands at that call.
+    pub const Whence = struct { at: ids.Span, added: bool };
+
     pub fn whence(
         c: *const Crate,
         buffer: ids.Buffer,
         token: u32,
-    ) error{ InvalidOffset, ExpansionTraceOrder }!ids.Span {
+    ) error{ InvalidOffset, ExpansionTraceOrder }!Whence {
         var at: ids.Span = .{ .buffer = buffer, .token = token };
+        var added = false;
         var before: usize = std.math.maxInt(usize);
         while (true) {
             // A macro can call itself as deep as `recursion_limit` says. Each buffer comes from an older one, so this
@@ -562,40 +595,46 @@ pub const Crate = struct {
             before = @backingInt(at.buffer);
             if (@backingInt(at.buffer) >= c.sources().len) return error.InvalidOffset;
             const src = &c.sources()[@backingInt(at.buffer)];
-            if (src.from != .call or c.texts.contains(at.buffer)) return at;
+            if (src.from != .call or c.texts.contains(at.buffer)) return .{ .at = at, .added = added };
             if (src.tokens.origin.len()) |n| {
                 if (at.token >= n) return error.InvalidOffset;
                 const o = src.tokens.origin.at(at.token);
-                // An argument is older than the call. A buffer that is not is another crate's: `core`'s `macro mir`
-                // wrote the token.
-                if (o.context == .root and @backingInt(o.span.buffer) < @backingInt(at.buffer)) {
+                if (o.followsSpan() and o.span.olderThan(at.buffer)) {
+                    if (o.provenance == .invocation) added = true;
                     at = o.span;
                     continue;
                 }
             }
+            added = true;
             const site = src.from.call;
             at = .{ .buffer = site.buffer, .token = @backingInt(c.ast(site.buffer).token(site.node)) };
         }
+    }
+
+    /// The location of a macro input, or null when it stands at the call.
+    pub fn findOrigin(c: *const Crate, o: Tokens.Origin) !?Spot {
+        if (!o.followsSpan()) return null;
+        var spot = try c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token) orelse return null;
+        if (o.provenance == .invocation) spot.expanded = true;
+        return spot;
     }
 
     /// Where a person finds `place`, or its token `first`.
     pub fn find(c: *const Crate, place: Place, first: ?u32) !?Spot {
         const token = first orelse
             if (place.node != .none) @backingInt(c.ast(place.buffer).token(place.node)) else return null;
-        const at = c.whence(place.buffer, token) catch |err| return if (err == error.InvalidOffset) null else err;
+        const found = c.whence(place.buffer, token) catch |err| return if (err == error.InvalidOffset) null else err;
+        const at = found.at;
         const src = &c.sources()[@backingInt(at.buffer)];
         const written = c.texts.getPtr(at.buffer) orelse return null;
         const starts = src.tokens.starts orelse return null;
         if (at.token >= starts.len() or starts.at(at.token) >= written.len) return null;
-        // An argument is where the person wrote it, whatever macro it went through.
-        const o = c.view(place.buffer).origin(token);
-        const added = place.buffer != at.buffer and (o.context != .root or o.span.buffer == place.buffer);
         return .{
             .file = written.file,
             .text = written,
             .offset = starts.at(at.token),
             .len = c.view(at.buffer).word(at.token).len,
-            .expanded = added,
+            .expanded = found.added,
         };
     }
 
@@ -1260,7 +1299,7 @@ pub const Crate = struct {
 
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
         var tokens = v;
-        tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+        tokens.buffer = try c.nextBuffer();
         const top = c.scratch.mark();
         defer c.scratch.rewind(top);
         const a = c.scratch.allocator();
@@ -1318,10 +1357,24 @@ pub const Crate = struct {
         );
     }
 
+    /// The id `source` will give the next buffer. Nothing may add a buffer before that call: spans written
+    /// against this id name the expansion that is about to be parsed.
+    pub fn nextBuffer(c: *const Crate) error{TooManyBuffers}!ids.Buffer {
+        const n = std.math.cast(u32, c.buffers.items.len) orelse return error.TooManyBuffers;
+        return @fromBackingInt(n);
+    }
+
     /// The next buffer of this crate.
     pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
         var tokens = parsed.view;
-        tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+        const id = try c.nextBuffer();
+        // A call already wrote spans against the id `parse` peeked. A file was indexed as buffer 0.
+        if (from == .call) debug.assert(parsed.view.buffer == id);
+        tokens.buffer = id;
+        if (from == .file)
+            debug.assert(tokens.tokens.matchesNamedFile(from.file))
+        else if (c.texts.getPtr(id)) |written|
+            debug.assert(tokens.tokens.matchesNamedFile(written.file));
         tokens.tokens = try tokens.tokens.keep(c.a);
         const kept = parsed.tree;
         const src = parsed.src;
@@ -1551,14 +1604,12 @@ pub fn build(a: A, o: Options) !Crate {
     for (o.outputs) |*out| try c.provided.put(a, out.call, out);
     defer files.texts.leave();
     defer files.over.store(true, .monotonic);
-    const first = try files_mod.parse(
-        a,
-        files.texts.allocator(),
-        c.scratch,
-        o.symbols,
-        o.source orelse try o.read(files.texts.allocator(), o.file),
-        o.edition,
-    );
+    const first = try files_mod.parse(a, files.texts.allocator(), c.scratch, o.symbols, .{
+        .path = o.file,
+        .bytes = o.source orelse try o.read(files.texts.allocator(), o.file),
+        .edition = o.edition,
+        .docs = .unspelled,
+    });
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
     const node = c.ast(p.buffer).as(.root, p.node);
@@ -2192,7 +2243,10 @@ test "rust.names a .bl crate uses what is unstable without naming a feature" {
             return "pub trait P { fn p(&self); } impl<T> P for T { default fn p(&self) {} } #[blaze::anything] pub auto trait Q {} pub fn never(f: fn() -> !) { f() }";
         }
     };
-    for ([_]Str{ "lib.bl", "lib.rs" }) |file| {
+    for ([_]struct { file: Str, gated: bool }{
+        .{ .file = "lib.bl", .gated = false },
+        .{ .file = "lib.rs", .gated = true },
+    }) |case| {
         var arena: heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -2202,12 +2256,12 @@ test "rust.names a .bl crate uses what is unstable without naming a feature" {
             .symbols = symbols,
             .id = @fromBackingInt(1),
             .name = "sample",
-            .file = file,
+            .file = case.file,
             .read = Files.read,
             .edition = .rust2024,
         });
         try @import("gates.zig").check(a, &c);
-        try testing.expectEqual(mem.endsWith(u8, file, ".rs"), c.faults().len != 0);
+        try testing.expectEqual(case.gated, c.faults().len != 0);
         for (c.faults()) |f| try testing.expectEqual(defs.Code.feature_gate, f.code);
     }
 }

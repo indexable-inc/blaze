@@ -384,8 +384,8 @@ pub const Plan = struct {
     scoring: bool = false,
     reviewed: []const ScriptFacts = &.{},
     printed: ?names.Printed = null,
-    /// By unit: the source that stands here for a macro crate of another system. See `half`.
-    faces: []const ?Str = &.{},
+    /// By unit: the declarations of a macro crate of another system. See `half`.
+    faces: []const ?host.macros.Face = &.{},
     /// Whether a later check wants to put an edited body into the crates; see `names/splice.zig`.
     again: bool = false,
     /// See `Options.shown` of a crate.
@@ -430,7 +430,7 @@ pub const Plan = struct {
     /// The part for `triple`. A lang item, an impl and a layout are those of one system, so a session has one, and
     /// the crates that only build scripts and macros use are in another. All that crosses is a macro crate, which
     /// stands here as `faces` has it: without its dependencies. Units keep their numbers.
-    pub fn half(p: *const Plan, a: A, triple: Str, faces: []const ?Str) !Plan {
+    pub fn half(p: *const Plan, a: A, triple: Str, faces: []const ?host.macros.Face) !Plan {
         if (p.cursor != 0 or p.faces.len != 0) return error.PlanAlreadyStarted;
         const units = try a.dupe(Unit, p.units);
         var out = p.*;
@@ -620,6 +620,8 @@ pub const Plan = struct {
         o.libraries = try a.dupe(*const Crate, o.libraries);
         o.file = try a.dupe(u8, o.file);
         o.name = try a.dupe(u8, o.name);
+        if (o.source) |source| o.source = try a.dupe(u8, source);
+        if (o.face_writers) |writers| o.face_writers = try a.dupe(bool, writers);
         o.cfg = .{ .flags = try texts(a, o.cfg.flags), .values = values, .features = try texts(a, o.cfg.features) };
         o.lane = &s.lane;
         const c = try a.create(Crate);
@@ -785,7 +787,7 @@ pub const Plan = struct {
         var u = p.units[index];
         if (s.triple.len != 0 and !mem.eql(u8, s.triple, u.triple)) return error.UnitOfAnotherSystem;
         // A face has no code, so of its configuration only what its whole session agrees on counts.
-        if (index < p.faces.len) if (p.faces[index]) |source| return .{
+        if (index < p.faces.len) if (p.faces[index]) |face| return face.options(.{
             .cfg = .{ .values = try s.a.dupe(
                 cfg.Value,
                 &.{.{ .key = "target_pointer_width", .value = try @import("package/cfg.zig").pointerWidth(u.triple) }},
@@ -793,14 +795,13 @@ pub const Plan = struct {
             .id = @fromBackingInt(@as(u32, @intCast(id))),
             .symbols = s.symbols,
             .file = u.root,
-            .source = source,
             .printed = p.printed,
             .read = read,
             .edition = u.edition,
             .limit = u.package.limit,
             .name = u.crate_name,
             .proc_macro_target = u.target.kind == .proc_macro,
-        };
+        });
         const given = try p.scripted(s.a, &u, index);
         if (given == null) {
             if (u.build_script) |script| for (p.reviewed) |facts| try facts.apply(s.a, &u, p.units[script], read);

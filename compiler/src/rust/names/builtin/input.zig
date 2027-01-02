@@ -48,13 +48,32 @@ const Builder = struct {
         o.joint = false;
         // Nobody wrote it, so its place is the call and not the argument.
         o.span = span;
+        o.provenance = .expansion;
         try b.origins.append(b.c.work, o);
     }
 
+    fn words(b: *Builder, from: Tokens, start: u32, end: u32) !void {
+        try b.tags.appendSlice(b.c.work, from.tags[start..end]);
+        from.text.copy(try b.text.addManyAsSlice(b.c.work, end - start), start);
+    }
+
     fn copy(b: *Builder, start: u32, end: u32) !void {
-        try b.tags.appendSlice(b.c.work, b.v.tokens.tags[start..end]);
-        b.v.tokens.text.copy(try b.text.addManyAsSlice(b.c.work, end - start), start);
+        try b.words(b.v.tokens, start, end);
         for (start..end) |i| try b.origins.append(b.c.work, b.v.origin(@intCast(i)));
+    }
+
+    fn paste(b: *Builder, made: Tokens) !void {
+        const end: u32 = @intCast(made.tags.len - 1);
+        try b.words(made, 0, end);
+        for (0..end) |i| try b.origins.append(b.c.work, b.pasted(made.origin.at(i)));
+    }
+
+    /// What a macro added for `target` stands where it is now. An inner expansion that was pasted here
+    /// never became a buffer, so its tokens still name `target` and take the index they have now.
+    fn pasted(b: *Builder, origin: Tokens.Origin) Tokens.Origin {
+        var o = origin;
+        if (o.span.buffer == b.target) o.span.token = @intCast(b.origins.items.len);
+        return o;
     }
 
     fn mark(b: *Builder) ids.Span {
@@ -114,7 +133,7 @@ pub fn lang(c: *const Crate, h: *const Crate, word: Str) ?ids.Def {
     return null;
 }
 
-fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end: u32) !Tokens {
+fn legacyPanic(c: *Crate, h: *const Crate, p: Place, key: Str, start: u32, end: u32, target: ids.Buffer) !Tokens {
     const name = try c.intern(key);
     const id: Diagnostic = .{ .owner = h.options.id, .name = name };
     const d = c.builtins.legacy.get(id) orelse blk: {
@@ -125,7 +144,7 @@ fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: Str, start: u32, end
         }
         return error.MissingEditionPanic;
     };
-    return @import("../collect.zig").declarative(c, d, v, start, end);
+    return @import("scope.zig").rules(c, d, c.view(p.buffer), start, end, p, .{ .paste = target });
 }
 
 pub fn expand(
@@ -188,7 +207,7 @@ pub fn expand(
                     .unreachable_ => "unreachable_2015_macro",
                     else => null,
                 };
-                if (diagnostic) |item| return legacyPanic(c, h, v, item, start, end);
+                if (diagnostic) |item| return legacyPanic(c, h, p, item, start, end, target);
             }
             var msg = start;
             var predicate_end = start;
@@ -215,11 +234,8 @@ pub fn expand(
                 if (msg != end and (edition == .rust2015 or edition == .rust2018)) {
                     const provider = if (c.table.macro_prelude) |root| c.home(root) else h;
                     const item = if (provider == h) "core_panic_2015_macro" else "std_panic_2015_macro";
-                    const expanded = try legacyPanic(c, provider, v, item, msg, end);
-                    const len = expanded.tags.len - 1;
-                    try b.tags.appendSlice(c.work, expanded.tags[0..len]);
-                    expanded.text.copy(try b.text.addManyAsSlice(c.work, len), 0);
-                    for (0..len) |i| try b.origins.append(c.work, expanded.origin.at(i));
+                    const made = try legacyPanic(c, provider, p, item, msg, end, target);
+                    try b.paste(made);
                     try b.one(.r_brace, .empty, start);
                     return b.finish(end);
                 }
@@ -318,12 +334,12 @@ pub fn message(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end:
     return part(c, scope, p, v, start, end, 0, false);
 }
 
-pub fn join(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, depth: usize) anyerror!Str {
+pub fn join(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, nested: usize) anyerror!Str {
     var out: ArrayList(u8) = .empty;
     var i = start;
     while (i < end) {
         const stop = try delimiter(v, i, end);
-        try out.appendSlice(c.a, try part(c, scope, p, v, i, stop, depth, true));
+        try out.appendSlice(c.a, try part(c, scope, p, v, i, stop, nested, true));
         i = stop + 1;
     }
     return out.items;
@@ -336,7 +352,7 @@ fn part(
     v: tt.View,
     start: u32,
     end: u32,
-    depth: usize,
+    nested: usize,
     scalar: bool,
 ) anyerror!Str {
     const tags = v.tokens.tags;
@@ -369,7 +385,7 @@ fn part(
     }
     if (path.items.len == 1 and !global and !collect.opaqueMark(c, site)) {
         if (c.reader.find(c, scope, path.items[0], v.tokens.context(first))) |d| {
-            return eager(c, scope, p, d, v, first, i + 2, last - 1, depth, scalar);
+            return eager(c, scope, p, d, v, first, i + 2, last - 1, nested, scalar);
         }
     }
     const r = collect.bangPath(
@@ -383,10 +399,10 @@ fn part(
             (c.reader != .body and !c.eager_discovery)) return error.UnresolvedEagerMacro;
         const hit = try c.foundMacro(c.scope(scope), path.items, p, .call) orelse return error.UnresolvedEagerMacro;
         if (hit == .err) return error.BuiltinReported;
-        return eager(c, scope, p, hit.def, v, first, i + 2, last - 1, depth, scalar);
+        return eager(c, scope, p, hit.def, v, first, i + 2, last - 1, nested, scalar);
     };
     if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
-    return eager(c, scope, p, r.res.def, v, first, i + 2, last - 1, depth, scalar);
+    return eager(c, scope, p, r.res.def, v, first, i + 2, last - 1, nested, scalar);
 }
 
 pub fn readInclude(a: A, read: @import("../modules.zig").Read, file: Str, path: Str, bytes: bool) !Included {
@@ -419,17 +435,17 @@ pub fn variable(
     v: tt.View,
     start: u32,
     end: u32,
-    depth: usize,
+    nested: usize,
     optional: bool,
 ) !Variable {
     const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
     if (start >= last) return error.MissingVariable;
     const stop = try delimiter(v, start, last);
-    const key = try part(c, scope, p, v, start, stop, depth, false);
+    const key = try part(c, scope, p, v, start, stop, nested, false);
     var diagnostic: ?Str = null;
     if (stop < last) {
         if (optional or try delimiter(v, stop + 1, last) != last) return error.ExpectedLiteral;
-        diagnostic = try part(c, scope, p, v, stop + 1, last, depth, false);
+        diagnostic = try part(c, scope, p, v, stop + 1, last, nested, false);
     }
     const value = for (c.unkeyed.env) |entry| {
         if (mem.eql(u8, key, entry.key)) break entry.value;
@@ -453,16 +469,9 @@ fn eager(
     if (try c.macroRefused(p, v, begin - 3, d, false)) return error.BuiltinReported;
     // Eager expansions have no source buffers of their own. Count the
     // enclosing calls once, then charge only further invocations, not literals.
-    var depth = nested;
-    if (depth == 0) {
-        depth = 1;
-        var buffer = v.buffer;
-        while (c.sources()[@backingInt(buffer)].from == .call) {
-            buffer = c.sources()[@backingInt(buffer)].from.call.buffer;
-            depth += 1;
-        }
-    }
+    const depth = if (nested == 0) 1 + @as(usize, (try c.enclosingFile(v.buffer)).depth) else nested;
     if (depth >= @import("../../recursion.zig").ofCrate(c)) return error.EagerRecursionLimit;
+    const next = depth + 1;
     const name = if (c.home(d).metadata.items[d.index].builtin) |key|
         c.text(if (key == .empty) c.column(d, .name) else key)
     else
@@ -483,7 +492,7 @@ fn eager(
                 stop,
             ) orelse return error.BuiltinReported
         else
-            try @import("../collect.zig").declarative(c, d, v, begin, stop);
+            try @import("scope.zig").rules(c, d, v, begin, stop, p, .{ .eager = v.origin(first).span });
         // The predicate can stand in text of its own, so a feature it lacks is told at the builtin's call.
         var asked = needs.iterator();
         while (asked.next()) |x| x.value.* = @backingInt(c.ast(p.buffer).token(p.node));
@@ -492,17 +501,17 @@ fn eager(
         // An expression takes one `;` after what a macro wrote.
         const end = out.tags.len - 1;
         const semi = end > 1 and out.tags[end - 1] == .semi;
-        return part(c, scope, p, expanded, 0, @intCast(end - @intFromBool(semi)), depth + 1, scalar);
+        return part(c, scope, p, expanded, 0, @intCast(end - @intFromBool(semi)), next, scalar);
     }
     if (mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, begin, stop);
-    if (mem.eql(u8, name, "concat")) return join(c, scope, p, v, begin, stop, depth + 1);
+    if (mem.eql(u8, name, "concat")) return join(c, scope, p, v, begin, stop, next);
     if (mem.eql(u8, name, "env")) {
-        const resolved = try variable(c, scope, p, v, begin, stop, depth + 1, false);
+        const resolved = try variable(c, scope, p, v, begin, stop, next, false);
         return resolved.required(c, p);
     }
     if (mem.eql(u8, name, "include_str")) {
         const last = if (stop > begin and v.tokens.tags[stop - 1] == .comma) stop - 1 else stop;
-        const path = try part(c, scope, p, v, begin, last, depth + 1, false);
+        const path = try part(c, scope, p, v, begin, last, next, false);
         const included = try readInclude(
             c.a,
             c.options.read,
@@ -659,7 +668,7 @@ test "rust.builtin nested offset fields and pattern types" {
 pub const Position = struct { text: *const @import("../text.zig").Text, byte: u32, at: ids.Span };
 
 pub fn position(c: *const Crate, buf: ids.Buffer, at: u32) !Position {
-    const w = try c.whence(buf, at);
+    const w = (try c.whence(buf, at)).at;
     const starts = c.sources()[@backingInt(w.buffer)].tokens.starts orelse return error.MissingLocation;
     const text = c.texts.getPtr(w.buffer) orelse return error.MissingLocation;
     if (w.token >= starts.len() or starts.at(w.token) > text.len) return error.InvalidOffset;

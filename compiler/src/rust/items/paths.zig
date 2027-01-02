@@ -41,7 +41,7 @@ pub fn object(q: anytype, d: Def, at: *const Index) ?[]const Index {
     if (tr.tag(n) == .ty_dyn) return tr.list(tr.as(.ty_dyn, n).bounds);
     if (tr.tag(n) != .ty_path) return null;
     const token = @backingInt(tr.token(n));
-    const bare = src.tokens.origin != .file and src.tokens.origin.at(token).wrap == .bare;
+    const bare = src.tokens.origin != .file and src.tokens.origin.at(token).capture.wrap == .bare;
     if (!bare and @backingInt(src.tokens.editionAt(token)) >= @backingInt(ids.Edition.rust2021)) return null;
     const p = tr.as(.ty_path, n).path;
     if (tr.as(.path, p).qself != .none) return null;

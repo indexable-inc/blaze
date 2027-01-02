@@ -37,6 +37,7 @@ const passed = @import("passed.zig");
 const remote = @import("../rust/package/gh_fetch.zig");
 const executable = @import("../codegen/executable.zig");
 const graph = @import("../rust/package/mod.zig");
+const macros = @import("../rust/host/macros.zig");
 const Target = executable.Target;
 const pool = @import("../fast/work_pool.zig");
 const now = @import("../accel/platform.zig").now;
@@ -77,7 +78,7 @@ const Loaded = struct {
 };
 
 /// What the check of the crates that run here left, for a package for another system.
-const Own = struct { faces: []const ?S = &.{}, status: u8 = 0, stopped: []const report.Where = &.{} };
+const Own = struct { faces: []const ?macros.Face = &.{}, status: u8 = 0, stopped: []const report.Where = &.{} };
 
 /// What makes a check with no fault the last one until something changes.
 const Settling = struct { record: *Settled, compared: ?Settled.Compared, witness: *const files.Witness };
@@ -860,10 +861,10 @@ fn here(
     if (found.status() != 0) try report.diagnose(scratch, w, dir, name, found, how.rows, db);
     const stopped = try a.dupe(report.Where, try report.places(scratch, found));
     for (stopped) |*at| at.file = try a.dupe(u8, at.file);
-    const faces = try a.alloc(?S, p.plan.units.len);
+    const faces = try a.alloc(?macros.Face, p.plan.units.len);
     for (faces, p.plan.units, p.plan.built) |*face, u, built| {
         face.* = if (built != null and u.target.kind == .proc_macro)
-            try @import("../rust/host/macros.zig").face(a, built.?)
+            try macros.face(a, built.?)
         else
             null;
     }

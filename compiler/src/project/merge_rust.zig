@@ -8,16 +8,18 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const mem = std.mem;
 const testing = std.testing;
+const paths = @import("../rust/paths.zig");
 
 pub fn read(a: A, path: S, text: S) !?Piece {
     const symbols = try a.create(@import("../rust/symbols.zig").Symbols);
     try symbols.init(a);
     defer symbols.deinit();
-    const edition: @import("../rust/edition.zig").Edition = if (mem.endsWith(u8, path, ".bl"))
-        .blaze2027
-    else
-        .rust2024;
-    const tokens = @import("../rust/syntax/source.zig").lex(a, symbols, text, edition) catch |err| switch (err) {
+    const edition: @import("../rust/edition.zig").Edition = if (paths.isBlazeFile(path)) .blaze2027 else .rust2024;
+    const tokens = @import("../rust/syntax/source.zig").lexInto(a, a, symbols, .{
+        .path = path,
+        .bytes = text,
+        .edition = edition,
+    }) catch |err| switch (err) {
         error.SourceTooLarge => return null,
         error.OutOfMemory => return err,
     };

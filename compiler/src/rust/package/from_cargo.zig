@@ -232,7 +232,7 @@ const Conversion = struct {
         const file = for (p.targets) |t| {
             if (t.kind != .build) break t.path;
         } else "";
-        const said: m.Edition = if (mem.endsWith(u8, file, ".rs")) .rust2024 else .blaze2027;
+        const said = @import("project.zig").editionOf(null, file);
         if (p.edition != said) facts.edition = p.edition;
         facts.manifest = try Io.Dir.cwd().readFileAlloc(
             c.io,

@@ -216,11 +216,7 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !tokens
         const name = c.text(if (key == .empty) r.name else key);
         return builtin.expand(c, h, scope, name, p, raw_first, raw_last);
     }
-    return declarative(c, d, c.view(p.buffer), raw_first, raw_last);
-}
-
-pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32) !tokens.Tokens {
-    return rules(c, d, source, raw_first, raw_last, null);
+    return rules(c, d, c.view(p.buffer), raw_first, raw_last, p, .next);
 }
 
 fn attrArm(v: tt.View, i: u32, end: u32) ?u32 {
@@ -241,7 +237,15 @@ pub fn hasAttribute(v: tt.View, body: tree.Range) bool {
     return false;
 }
 
-pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, attribute: ?Place) !tokens.Tokens {
+pub fn rules(
+    c: *Crate,
+    d: Def,
+    source: tt.View,
+    raw_first: u32,
+    raw_last: u32,
+    at: Place,
+    placement: union(enum) { next, attribute, paste: ids.Buffer, eager: ids.Span },
+) !tokens.Tokens {
     const h = c.home(d);
     const r = c.row(d);
     // Matching keeps nothing but the winning arm's output.
@@ -250,12 +254,7 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
     const scratch = c.scratch.allocator();
     const normalized = try tt.macroInput(scratch, source, raw_first, raw_last, .raw);
     const input = normalized.view;
-    var whole: @import("../match.zig").Input = .{
-        .view = input,
-        .first = normalized.start,
-        .last = normalized.end,
-        .caller = c,
-    };
+    var whole: @import("../match.zig").Input = .{ .view = input, .first = normalized.start, .last = normalized.end };
     const v = h.view(r.place.buffer);
     const node = h.ast(r.place.buffer).get(r.place.node);
     const body = switch (node) {
@@ -293,7 +292,7 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
         const key: Crate.Arm = .{ .def = d, .at = i };
         i = v.mate(rhs) + 1;
         if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
-        if (attr != (attribute != null)) continue;
+        if (attr != (placement == .attribute)) continue;
         const matcher = c.matchers.get(key) orelse blk: {
             const compiled = try @import("../match.zig").compile(
                 c.a,
@@ -306,7 +305,7 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
             break :blk compiled;
         };
         if (try matcher.matchIn(scratch, &whole, @import("../../syntax/parse.zig").parse)) |caps| {
-            if (attribute) |at| {
+            if (attr) {
                 const wrapped = c.ast(at.buffer).as(.attr, at.node).is_unsafe == .yes;
                 if (wrapped != unsafe_arm) {
                     try c.fault(
@@ -325,14 +324,29 @@ pub fn rules(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32, 
             const caller = source.tokens.context(raw_first -| 1);
             return @import("../transcribe.zig").marked(c.a, c.work, scratch, v, rhs + 1, v.mate(rhs), input, caps, .{
                 .context = if (mode == .transparent) caller else context,
-                .crate_keyword = if (mode == .@"opaque") context else .root,
+                .crate_keyword = switch (mode) {
+                    .@"opaque" => context,
+                    .semiopaque => if (h == c) null else .root,
+                    .transparent => .root,
+                },
                 .dollar_crate = context,
+                .target = switch (placement) {
+                    .eager => |call| .{ .invocation = call },
+                    .next, .attribute => if (h == c) .definition else .{ .expansion = try c.nextBuffer() },
+                    .paste => |target| if (h == c) .definition else .{ .expansion = target },
+                },
                 .layers = .{
                     .macro = d,
                     .to = &c.contexts,
                     .transparent = mode == .transparent,
-                    .variables = if (c.unkeyed.expander != null) &c.macros.variables else null,
-                    .foreign = if (h == c) null else h.contexts.items,
+                    .variables = if (c.unkeyed.expander != null) .{
+                        .list = &c.variables,
+                        .call = if (placement == .eager)
+                            placement.eager
+                        else
+                            .{ .buffer = at.buffer, .token = @backingInt(c.ast(at.buffer).token(at.node)) },
+                    } else null,
+                    .foreign_marks = if (h == c) null else h.contexts.items,
                 },
             });
         }
@@ -562,65 +576,6 @@ test "rust.names a type may be 200 deep" {
         .edition = .rust2021,
     });
     try testing.expectEqual(0, c.faults().len);
-}
-
-test "rust.names a macro expression in a .bl file can use with before changing edition" {
-    const front = crate;
-    const fixture = struct {
-        fn read(_: Allocator, file: []const u8) ![]const u8 {
-            if (mem.eql(u8, file, "lib.rs")) return
-            \\#[macro_export] macro_rules! pair {
-            \\    ($left:expr, $right:expr $(,)?) => { pub struct Expression; };
-            \\    ($($tokens:tt)*) => { pub struct Tokens; };
-            \\}
-            \\#[macro_export] macro_rules! relay {
-            \\    ($e:expr) => { $crate::pair!{ $e, 9 } };
-            \\    ($($tokens:tt)*) => { pub struct Tokens; };
-            \\}
-            \\#[macro_export] macro_rules! generated {
-            \\    () => { $crate::pair!{ with rate = credit { paid(2) }, 9 } };
-            \\}
-            ;
-            if (mem.eql(u8, file, "generated.bl")) return "dep::generated!();";
-            if (mem.startsWith(u8, file, "forward")) return "dep::relay!(with rate = credit { paid(2) });";
-            return "dep::pair!(with rate = credit { paid(2) }, 9,);";
-        }
-    };
-    var arena = heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const syms = try a.create(front.Symbols);
-    try syms.init(a);
-    const dep = try front.build(a, .{
-        .symbols = syms,
-        .id = @fromBackingInt(0),
-        .name = "dep",
-        .file = "lib.rs",
-        .read = fixture.read,
-        .edition = .rust2024,
-    });
-    try testing.expectEqual(0, dep.faults().len);
-    for ([_][]const u8{
-        "main.rs",
-        "main.bl",
-        "forward.rs",
-        "forward.bl",
-        "generated.bl",
-    }, [_]bool{ false, true, false, true, false }) |file, expression| {
-        errdefer debug.print("file {s}\n", .{file});
-        const c = try front.build(a, .{
-            .symbols = syms,
-            .id = @fromBackingInt(1),
-            .name = "caller",
-            .file = file,
-            .read = fixture.read,
-            .edition = .rust2024,
-            .deps = &.{.{ .name = "dep", .crate = &dep }},
-        });
-        try testing.expectEqual(0, c.faults().len);
-        const expected = if (expression) "Expression" else "Tokens";
-        try testing.expect(c.lookup(c.table.root, .types, try c.intern(expected)) != null);
-    }
 }
 
 test "rust.builtin a generated macro keeps the crate its author wrote through later crates" {

@@ -99,7 +99,11 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             );
             if (opts.included) |dest| dest.* = included;
             if (key == .include) {
-                return (try tt.lex(a, v.symbols, included.source, v.tokens.editionAt(start))).tokens;
+                return (try tt.lexInto(a, a, v.symbols, .{
+                    .path = included.file,
+                    .bytes = included.source,
+                    .edition = v.tokens.editionAt(start),
+                })).tokens;
             }
             return string(a, v, start, included.source, key == .include_bytes);
         },
@@ -117,6 +121,7 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
 /// each copied operand alone: Tokens.editionAt reads its own origin.
 pub fn generatedOrigin(v: tt.View, at: u32) Tokens.Origin {
     var o = v.origin(at);
+    o.capture.variable = .none;
     if (@import("../edition.zig").enabled(.modes, o.edition)) o.edition = .blaze;
     return o;
 }
@@ -231,7 +236,12 @@ fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set, needs: *cfg.Need
     for (origins, first..) |*o, j| o.* = v.origin(@intCast(j));
     out[n] = .eof;
     text[n] = .empty;
-    return .{ .tags = out, .text = .{ .all = text }, .origin = .{ .loose = origins }, .edition = v.tokens.edition };
+    return .{
+        .tags = out,
+        .text = .{ .all = text },
+        .origin = .{ .loose = origins },
+        .edition = v.tokens.edition,
+    };
 }
 
 const scale = @import("../syntax/scale.zig");
@@ -375,18 +385,19 @@ fn spaced(v: tt.View, p: u32, i: u32) bool {
     const prev = v.tokens.tags[p];
     const tag = v.tokens.tags[i];
     // Inside braces the opening one decides for both ends.
-    if (prev == .l_brace) return tag != .r_brace and v.origin(p).spacing != .joined;
-    if (tag == .r_brace) return v.origin(v.mate(i)).spacing != .joined;
+    if (prev == .l_brace) return tag != .r_brace and v.origin(p).capture.spacing != .joined;
+    if (tag == .r_brace) return v.origin(v.mate(i)).capture.spacing != .joined;
     if (prev == .l_paren or prev == .l_bracket or tag == .r_paren or tag == .r_bracket) return false;
     const origin = v.origin(p);
-    if (origin.spacing == .joined) return false;
+    if (origin.capture.spacing == .joined) return false;
     const name = tokens.isIdentLike(prev) and
         (prev != .kw_gen or @backingInt(origin.edition) < @backingInt(@TypeOf(origin.edition).rust2024));
     if (prev == .dot) return tt.punctuation(tag);
     return switch (tag) {
         .comma, .semi, .dot => tt.punctuation(prev),
         .bang => !name,
-        .l_paren => origin.spacing == .captured or !(name or prev == .kw_fn or prev == .kw_Self or prev == .kw_pub),
+        .l_paren => origin.capture.spacing == .captured or
+            !(name or prev == .kw_fn or prev == .kw_Self or prev == .kw_pub),
         .l_bracket => prev != .pound,
         else => prev != .dollar or !tt.ident(tag),
     };
@@ -486,14 +497,12 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
 
 fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     const v = c.view(p.buffer);
-    var at = p;
-    while (!c.texts.contains(at.buffer)) at = c.sources()[@backingInt(at.buffer)].from.call;
-    const loc = c.texts.getPtr(at.buffer).?;
+    const loc = try c.enclosingFile(p.buffer);
     const key = if (mem.eql(u8, name, "unreachable"))
         Key.unreachable_
     else
         meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
-    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    const target = try c.nextBuffer();
     var needs: cfg.Needs = .{};
     var options: Options = .{ .cfg = c.unkeyed.cfg, .needs = &needs, .file = loc.file, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, c.table.enclosingModule(c.scope(scope)));

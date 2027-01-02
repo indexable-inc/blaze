@@ -12,6 +12,11 @@ pub fn isSource(name: S) bool {
     } else false;
 }
 
+/// Whether the file is in our own language by its name. It can still be on a Rust edition.
+pub fn isBlazeFile(name: S) bool {
+    return mem.endsWith(u8, name, ".bl");
+}
+
 const path = std.fs.path;
 const A = std.mem.Allocator;
 const S = []const u8;

@@ -951,6 +951,37 @@ test "rust.check only a macro crate that is called needs a program" {
     try t.expectEqualSlices(bool, &.{ false, false, false }, alone);
 }
 
+test "rust.check host programs built with stale macro locations are rebuilt once" {
+    const t = std.testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const previous = blk: {
+        const cache = @import("../rust/host/cache.zig");
+        var h = crypto.hash.Blake3.init(.{});
+        cache.add(&h, "native-program-v3");
+        cache.add(&h, try session.pinned(a));
+        break :blk cache.finish(&h);
+    };
+    const current = try host_program.Compiler.digest(a);
+    const id: [32]u8 = @splat(1);
+    const made = try path.join(a, &.{ home, "made" });
+    const old: host.images.Store = .{ .io = t.io, .home = home, .tools = "", .native = previous };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "made", .data = "old column" });
+    try (host.images.Builder{ .store = old }).adopt(a, id, previous, made);
+    try t.expectEqualDeep(previous, (try old.compiled(a, id)).?);
+    const upgraded = madeBy(old, current);
+    try t.expectEqual(null, try upgraded.compiled(a, id));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "made", .data = "fresh column" });
+    try (host.images.Builder{ .store = upgraded }).adopt(a, id, current, made);
+    const by = (try madeBy(old, current).compiled(a, id)).?;
+    const program = try upgraded.program(a, id, by);
+    try t.expectEqualStrings("fresh column", try Io.Dir.cwd().readFileAlloc(t.io, program, a, .unlimited));
+}
+
 test "rust.check a refused compile is remembered by this compiler, and nothing that may pass next time is" {
     const t = std.testing;
     var arena = heap.ArenaAllocator.init(t.allocator);

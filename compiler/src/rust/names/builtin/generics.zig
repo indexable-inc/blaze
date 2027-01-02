@@ -32,7 +32,7 @@ const Emit = struct {
             // Preserve its precedence when the synthesized header is lexed.
             switch (e.v.tokens.tags[i]) {
                 .open_none, .close_none => |tag| {
-                    if (e.v.origin(i).wrap != .syntax or e.v.mate(i) < start or e.v.mate(i) >= end) continue;
+                    if (e.v.origin(i).capture.wrap != .syntax or e.v.mate(i) < start or e.v.mate(i) >= end) continue;
                     try e.out.append(e.a, if (tag == .open_none) '(' else ')');
                 },
                 else => try e.token(i),
@@ -402,7 +402,7 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
     };
     const result = try @import("../tt.zig").lex(a, c.symbols, out.items, origin.edition);
     const origins = try a.alloc(Tokens.Origin, result.tokens.tags.len);
-    const target: ids_mod.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    const target = try c.nextBuffer();
     for (result.tokens.text.all, origins, 0..) |s, *o, i| {
         o.* = origin;
         o.joint = result.origin(@intCast(i)).joint;

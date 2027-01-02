@@ -40,6 +40,7 @@ const atomic = std.atomic;
 const fs = std.fs;
 const heap = std.heap;
 const mem = std.mem;
+const testing = std.testing;
 
 const cargo_toml = "Cargo.toml";
 const caller_name = "caller";
@@ -259,9 +260,12 @@ const Caller = struct {
         } else return error.MacroCrateNotPlanned;
         self.why = if (unit < self.macros.why.len) self.macros.why[unit] else "";
         const id = self.macros.ids[unit] orelse return error.MacroCrateWaitsForBuildScript;
-        const program = try self.macros.program(self.macros, c.a, id, try macros.listed(a, c.home(macro))) orelse
+        const maker = c.home(macro);
+        const list = try macros.registered(a, maker);
+        const entries = try macros.entries(a, maker, list);
+        const program = try self.macros.program(self.macros, c.a, id, entries) orelse
             return error.MacroProgramNotCompiled;
-        const found: Home = .{ .id = id, .program = program, .list = try macros.registered(c.a, c.home(macro)) };
+        const found: Home = .{ .id = id, .program = program, .list = try c.a.dupe(macros.Registered, list) };
         self.why = "";
         try self.homes.put(c.a, macro.owner(), found);
         return found;
@@ -348,10 +352,7 @@ const Run = struct {
             if (m.def == call.macro) break i;
         } else return error.UnknownMacro;
         var spans: Spans = .{ .a = r.a };
-        // A macro crate decides the edition of what its macros make.
-        var site = call.site;
-        site.joint = false;
-        site.edition = r.c.home(call.macro).options.edition;
+        var site = expansion.siteOf(r.c, home.list[index], call.site);
         for ([_]ids.Context{ unnamed, site.context, call.context }) |context| {
             site.context = context;
             _ = try spans.add(site);
@@ -359,7 +360,7 @@ const Run = struct {
         const input = try spans.encode(call.input);
         const args = if (call.args) |x| try spans.encode(x) else null;
         const empty = if (call.kind == .attribute and args == null) try spans.nothing() else null;
-        const variables = try spans.through(&r.c.macros.variables);
+        const variables = try spans.through(r.c.variables.items);
         return .{
             .variables = variables,
             .call = at,
@@ -836,25 +837,20 @@ const Run = struct {
 
     /// Where each span stands. A token that another macro wrote stands where the call does.
     fn locate(r: *Run, w: *Work) !void {
-        const at = r.calls[w.call].at;
-        const call = try r.c.find(at, null) orelse return error.MacroCallWithoutPlace;
+        const enclosing_call = r.calls[w.call].at;
+        const call = try r.c.findOrigin(r.calls[w.call].site) orelse
+            try r.c.find(enclosing_call, null) orelse return error.MacroCallWithoutPlace;
         const list = try r.a.alloc(Location, w.origins.len);
         const Part = struct { file: S, bytes: S, start: u64, end: u64 };
         const parts = try r.a.alloc(Part, list.len);
-        const number = r.numbered(at);
+        const number = r.numbered(enclosing_call);
         for (list, parts, w.origins, w.until, 1..) |*loc, *part, o, until, own| {
-            const spot = (if (own > 3 and o.context == .root)
-                try r.c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token)
-            else
-                null) orelse call;
+            const spot = if (own <= host.server.mixed_context) call else try r.c.findOrigin(o) orelse call;
             var end = spot.offset + spot.len;
             if (until != own) {
-                const last = w.origins[until - 1];
-                if (last.context == .root) {
-                    if (try r.c.find(.{ .buffer = last.span.buffer, .node = .none }, last.span.token)) |close| {
-                        if (close.text == spot.text and close.offset >= spot.offset) {
-                            end = close.offset + @max(1, close.len);
-                        }
+                if (try r.c.findOrigin(w.origins[until - 1])) |close| {
+                    if (close.text == spot.text and close.offset >= spot.offset) {
+                        end = close.offset + @max(1, close.len);
                     }
                 }
             }
@@ -921,9 +917,6 @@ const Run = struct {
 
 /// Numbers the spans of one call from 1, in the order they are added.
 const Spans = struct {
-    const Variables = @import("../names/transcribe.zig").Variables;
-    const Written = @import("../names/transcribe.zig").Written;
-
     a: A,
     origins: ArrayList(Tokens.Origin) = .empty,
     until: ArrayList(u32) = .empty,
@@ -954,17 +947,17 @@ const Spans = struct {
     }
 
     /// Adds the variables that the tokens came through, each once.
-    fn through(s: *Spans, known: *const Variables) ![]const u32 {
-        if (known.count() == 0) return &.{};
+    fn through(s: *Spans, known: []const Tokens.Origin) ![]const u32 {
+        if (known.len == 0) return &.{};
         const written = s.origins.items.len;
         var out: ArrayList(u32) = .empty;
-        var added: std.AutoHashMapUnmanaged(Written, u32) = .empty;
+        var added: std.AutoHashMapUnmanaged(Tokens.Variable, u32) = .empty;
         for (3..written) |i| {
-            const o = s.origins.items[i];
-            const variable = known.get(.{ .span = o.span, .context = o.context }) orelse continue;
+            const variable = s.origins.items[i].capture.variable;
+            if (variable == .none) continue;
             if (out.items.len == 0) try out.appendNTimes(s.a, 0, written);
-            const slot = try added.getOrPut(s.a, .{ .span = variable.span, .context = variable.context });
-            if (!slot.found_existing) slot.value_ptr.* = @backingInt(try s.add(variable));
+            const slot = try added.getOrPut(s.a, variable);
+            if (!slot.found_existing) slot.value_ptr.* = @backingInt(try s.add(known[@backingInt(variable) - 1]));
             out.items[i] = slot.value_ptr.*;
         }
         if (out.items.len != 0) try out.appendNTimes(s.a, 0, s.origins.items.len - written);
@@ -983,7 +976,7 @@ const Fixture = struct {
     const names = @import("../names/crate.zig");
 
     fn read(a: A, path: S) anyerror!S {
-        return Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(1 << 20));
+        return Dir.cwd().readFileAlloc(testing.io, path, a, .limited(1 << 20));
     }
 
     fn unit(
@@ -1016,7 +1009,7 @@ const Fixture = struct {
 
     /// The faults of a crate `text` that calls the fixture's macros. `declares` are its items after.
     fn check(a: A, m: *const Macros, dir: S, text: S, declares: []const S, faults: []const S) !void {
-        const t = std.testing;
+        const t = testing;
         const syms = try a.create(names.Symbols);
         try syms.init(a);
         defer syms.deinit();
@@ -1078,7 +1071,7 @@ fn putIn(a: A, m: *const Macros, dir: S, text: S, after: S) !*const Crate {
         .edition = .rust2021,
     });
     const path = try join(a, &.{ dir, "lib.rs" });
-    try Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = text });
+    try Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = text });
     const units = try a.dupe(
         Unit,
         &.{
@@ -1099,7 +1092,7 @@ fn putIn(a: A, m: *const Macros, dir: S, text: S, after: S) !*const Crate {
         .again = true,
         .expander = try m.expander(a, units, built, 1, &.{}, null),
     });
-    try std.testing.expectEqual(0, c.faults().len);
+    try testing.expectEqual(0, c.faults().len);
     try splice.prepare(a, c, &.empty);
     var scratch: @import("../scratch.zig").Scratch = .init(a);
     _ = try splice.into(
@@ -1114,8 +1107,186 @@ fn putIn(a: A, m: *const Macros, dir: S, text: S, after: S) !*const Crate {
     return c;
 }
 
+/// One call through the host, answered in memory instead of by a macro program.
+pub const SpanProbe = struct {
+    pub const sites = [_]b.Span{ mixed_site, call_site, def_site };
+    answer: union(enum) { literal, forward, parens: b.Span } = .literal,
+    request: ?batch.Request = null,
+    requests: usize = 0,
+
+    pub fn build(p: *SpanProbe, a: A, source: S) !*const Crate {
+        const provider =
+            \\#[proc_macro] pub fn invoke() {}
+            \\#[macro_export] macro_rules! emit { ($x:ident) => { crate::invoke!(marker $x) } }
+        ;
+        const c = try @import("../names/places_fixture.zig").clientOf(a, provider, source, .{
+            .expander = .{ .context = p, .run = run },
+            .edition = .rust2024,
+        });
+        try testing.expectEqual(0, c.faults().len);
+        try testing.expect(p.request != null);
+        return c;
+    }
+
+    fn run(ctx: *anyopaque, c: *Crate, calls: []const proc.Call, answers: []proc.Answer) !void {
+        const p: *SpanProbe = @ptrCast(@alignCast(ctx));
+        try testing.expectEqual(1, calls.len);
+        const call = &calls[0];
+        var wide: atomic.Value(bool) = .init(false);
+        var caller: Caller = .{
+            .macros = &.{
+                .wide = &wide,
+                .io = testing.io,
+                .home = "",
+                .worker = "",
+                .library = "mock/library",
+                .tools = "",
+                .records = Dir.cwd(),
+                .program = Fixture.program,
+                .ids = &.{ @splat(1), null },
+            },
+            .units = &.{
+                Fixture.unit("provider", "", .proc_macro, &.{}),
+                Fixture.unit(caller_name, "", .lib, &.{.{ .unit = 0, .extern_name = "provider" }}),
+            },
+            .built = &.{ c.home(call.macro), null },
+            .index = 1,
+            .env = &.{},
+            .output = null,
+        };
+        var r: Run = .{ .c = c, .a = c.a, .caller = &caller, .calls = calls, .answers = answers, .env = &.{} };
+        var w = try r.prepare(call, 0);
+        try r.locate(&w);
+        p.request = Run.request(&w);
+        p.requests += 1;
+        var storage: [128]u8 = undefined;
+        const frame = switch (p.answer) {
+            .forward => w.input,
+            .literal => try b.encode(&storage, &.{.{ .literal = .{
+                .kind = .str,
+                .symbol = "ok",
+                .suffix = null,
+                .span = call_site,
+            } }}),
+            .parens => |span| blk: {
+                var input: [1]b.Tree = undefined;
+                const name = (try b.decode(w.input, &input))[0];
+                break :blk try b.encode(&storage, &.{ name, .{ .group = .{
+                    .delimiter = .paren,
+                    .stream = null,
+                    .open = span,
+                    .close = span,
+                    .entire = span,
+                } } });
+            },
+        };
+        answers[0] = .{ .tokens = try r.tokens(&w, .{ .frame = frame, .derived = &.{}, .diagnostics = &.{} }) };
+    }
+};
+
+test "rust.host procedural spans in concat stand at the inner invocation" {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const source =
+        \\#[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
+        \\const S: &str = concat!(
+        \\    provider::invoke!()
+        \\);
+    ;
+    var probe: SpanProbe = .{};
+    _ = try probe.build(arena.allocator(), source);
+    const request = probe.request.?;
+    for (request.globals) |span| {
+        const loc = request.spans[@backingInt(span) - 1];
+        try t.expectEqual(mem.find(u8, source, "provider::invoke!").?, loc.start);
+        try t.expectEqual(3, loc.line);
+    }
+}
+
+test "rust.host procedural spans join a template and its variable at the invocation" {
+    try expectJoinedAt("pub use provider::invoke; const S: &str = provider::emit!(argument);", "provider", .{});
+    try expectJoinedAt(
+        \\use provider::invoke;
+        \\macro_rules! emit { ($m:ident, $x:ident) => { $m!(marker $x) } }
+        \\const S: &str = emit!(invoke, argument);
+    , "emit", .{});
+    try expectJoinedAt(
+        \\pub use provider::invoke;
+        \\#[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
+        \\macro_rules! wrap { ($m:ident, $x:ident) => { concat!($m!(marker $x)) } }
+        \\const S: &str = wrap!(invoke, argument);
+    , "wrap", .{});
+}
+
+test "rust.host procedural spans distinguish eager captures at the same location" {
+    try expectJoinedAt(
+        \\pub use provider::invoke;
+        \\use provider::emit;
+        \\#[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
+        \\macro_rules! wrap { ($m:ident) => { concat!($m!(left), $m!(right)) } }
+        \\const S: &str = concat!(wrap!(emit));
+    , "emit", .{ .requests = 2, .symbol = "right", .at = "wrap!" });
+}
+
+test "rust.host procedural spans keep the first eager capture when forwarding identical tokens" {
+    try expectJoinedAt(
+        \\use provider::invoke;
+        \\#[rustc_builtin_macro(concat)] macro_rules! concat { () => {} }
+        \\macro_rules! relay { ($m:ident $x:ident) => { invoke!($m $x) } }
+        \\macro_rules! send { ($p:ident, $x:ident) => { $p!(marker $x) } }
+        \\macro_rules! wrap { ($m:ident, $p:ident) => { concat!($m!($p, same), $m!($p, same)) } }
+        \\const S: &str = concat!(wrap!(send, relay));
+    , "send", .{ .requests = 2, .symbol = "same", .at = "wrap!" });
+}
+
+fn expectJoinedAt(source: S, invocation: S, want: struct {
+    requests: usize = 1,
+    symbol: S = "argument",
+    at: S = "argument",
+}) !void {
+    const t = testing;
+    var arena = heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var probe: SpanProbe = .{};
+    _ = try probe.build(a, source);
+    try t.expectEqual(want.requests, probe.requests);
+    const sent = probe.request.?;
+    var input: [2]b.Tree = undefined;
+    const trees = try b.decode(sent.input, &input);
+    try t.expectEqualStrings(want.symbol, trees[1].ident.symbol);
+    const marker = trees[0].ident.span;
+    const arg = trees[1].ident.span;
+    const argument = sent.spans[@backingInt(arg) - 1];
+    try t.expectEqual(mem.find(u8, source, want.at).?, argument.start);
+    try t.expect(argument.variable != 0);
+    var server: host.server.Server = .{ .a = a, .lists = a, .spans = sent.spans, .regions = sent.regions };
+    const start = mem.findLast(u8, source, invocation).?;
+    for ([_][2]b.Span{ .{ marker, arg }, .{ arg, marker } }) |pair| {
+        var reply: [32]u8 = undefined;
+        var joined = try spanReply(&server, .span_join, &pair, &reply);
+        if (try joined.flag()) return error.MissingJoinedSpan;
+        const span = try joined.handle(b.Span);
+        var range = try spanReply(&server, .span_byte_range, &.{span}, &reply);
+        try t.expectEqual(start, try range.number(u64));
+        try t.expectEqual(start + invocation.len, try range.number(u64));
+    }
+}
+
+fn spanReply(server: *host.server.Server, op: host.server.Op, spans: []const b.Span, reply: []u8) !b.Reader {
+    var request: [1 + 2 * @sizeOf(b.Span)]u8 = undefined;
+    var writer = b.Writer{ .rest = &request };
+    try writer.number(u8, @backingInt(op));
+    for (spans) |span| try writer.handle(span);
+    const bytes = request[0 .. request.len - writer.rest.len];
+    var reader = b.Reader{ .rest = try server.dispatch(bytes, reply) };
+    if (try reader.flag()) return error.SpanRequestFailed;
+    return reader;
+}
+
 test "rust.host a macro call without a program is a gap with its reason" {
-    const t = std.testing;
+    const t = testing;
     var arena = heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1160,7 +1331,7 @@ test "rust.host a macro call without a program is a gap with its reason" {
 }
 
 test "rust.host confined macros answer an ordinary crate, once per input" {
-    const t = std.testing;
+    const t = testing;
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const root = t.environ.getPosix("BLAZE_HOST_FIXTURE") orelse return error.SkipZigTest;
     var arena = heap.ArenaAllocator.init(t.allocator);
@@ -1287,7 +1458,7 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
 }
 
 test "rust.host host-level failures are not bisected" {
-    const t = std.testing;
+    const t = testing;
     try t.expect(Run.isHostFailure(error.HostMachineBusy));
     try t.expect(Run.isHostFailure(error.HostConfinementUnavailable));
     try t.expect(Run.isHostFailure(error.HostSupervisorFailed));

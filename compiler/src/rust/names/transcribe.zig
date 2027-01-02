@@ -43,15 +43,13 @@ pub fn run(
     });
 }
 
-/// Of a token that a macro was given as `$x`: the `$x` that put it into the answer. rustc's `METAVAR_SPANS`. The first
-/// one stays. rustc gives a tree that comes out of two of them the place of the second; here it keeps its own place.
-pub const Variables = std.AutoHashMapUnmanaged(Written, Tokens.Origin);
-pub const Written = struct { span: ids.Span, context: ids.Context };
-
 const Marks = struct {
     context: ids.Context,
-    crate_keyword: ids.Context,
+    /// Null for a plain `crate` that keeps its place in a local macro_rules template.
+    crate_keyword: ?ids.Context,
     dollar_crate: ids.Context,
+    /// Where template tokens stand. Captures keep their input spans.
+    target: union(enum) { definition, expansion: ids.Buffer, invocation: ids.Span } = .definition,
     /// Where a template with contexts of its own adds marks. Null: all its tokens get `context`.
     layers: ?struct {
         macro: ids.Def,
@@ -59,9 +57,9 @@ const Marks = struct {
         /// A transparent macro's names are the caller's.
         transparent: bool,
         /// Null when no procedural macro can ask.
-        variables: ?*Variables = null,
-        /// Contexts are numbered per crate: the marks of the template's crate, when it is another.
-        foreign: ?[]const ids.Mark,
+        variables: ?struct { list: *std.ArrayList(Tokens.Origin), call: ids.Span } = null,
+        /// Contexts are numbered per crate.
+        foreign_marks: ?[]const ids.Mark,
     } = null,
 };
 
@@ -108,6 +106,7 @@ const State = struct {
     indices: [128]u32 = undefined,
     lengths: [128]u32 = undefined,
     last_bound: ids.Context = .root,
+    last_variable: Tokens.Variable = .none,
     /// In `$($x)*`. rustc notes no tree that comes out of one.
     bare: bool = false,
     /// Written context to this expansion's.
@@ -126,7 +125,19 @@ const State = struct {
 
     fn mark(s: *State, i: u32) Error!Tokens.Origin {
         var origin = s.template.origin(i);
+        origin.capture.variable = .none;
         origin.context = try s.layer(origin.context);
+        switch (s.marks.target) {
+            .definition => origin.provenance = .definition,
+            .expansion => |buffer| {
+                origin.provenance = .expansion;
+                origin.span = .{ .buffer = buffer, .token = @intCast(s.rows.len) };
+            },
+            .invocation => |call| {
+                origin.provenance = .invocation;
+                origin.span = call;
+            },
+        }
         return origin;
     }
 
@@ -135,7 +146,7 @@ const State = struct {
         if (written == .root or l.transparent) return s.marks.context;
         const slot = try s.layered.getOrPut(s.a, written);
         if (!slot.found_existing) {
-            try l.to.append(s.keep, .{ .macro = l.macro, .written = if (l.foreign == null) written else .root });
+            try l.to.append(s.keep, .{ .macro = l.macro, .written = if (l.foreign_marks == null) written else .root });
             slot.value_ptr.* = @fromBackingInt(@as(u32, @intCast(l.to.items.len)));
         }
         return slot.value_ptr.*;
@@ -145,7 +156,7 @@ const State = struct {
     // bound. It names the same crate however many expansions carry it.
     fn bound(s: *State, context: ids.Context) Error!ids.Context {
         const l = s.marks.layers orelse return context;
-        const from = l.foreign orelse return context;
+        const from = l.foreign_marks orelse return context;
         const i = @backingInt(context) - 1;
         if (i >= from.len) return error.InvalidTemplate;
         const d = from[i].macro;
@@ -158,8 +169,12 @@ const State = struct {
     fn literal(s: *State, i: u32) Error!void {
         var origin = try s.mark(i);
         if (s.template.tokens.tags[i] == .kw_crate) {
-            const written = s.template.origin(i).context;
-            origin.context = if (written == .root) s.marks.crate_keyword else try s.bound(written);
+            const written = s.template.origin(i);
+            if (written.context != .root) {
+                origin.context = try s.bound(written.context);
+            } else if (s.marks.crate_keyword) |context| {
+                origin.context = context;
+            } else origin = written;
         }
         switch (s.template.tokens.tags[i]) {
             .l_paren, .r_paren, .l_brace, .r_brace, .l_bracket => {},
@@ -168,10 +183,10 @@ const State = struct {
                 const ts = s.template.tokens;
                 if (ts.text.at(i) != @import("../symbols.zig").known("f") or
                     !@import("../edition.zig").enabled(.modes, origin.edition) or
-                    i + 1 >= ts.tags.len or ts.tags[i + 1] != .str_lit) origin.spacing = .alone;
+                    i + 1 >= ts.tags.len or ts.tags[i + 1] != .str_lit) origin.capture.spacing = .alone;
             },
             // rustc forgets it after a bracket too.
-            else => origin.spacing = .alone,
+            else => origin.capture.spacing = .alone,
         }
         try s.append(s.template.tokens.tags[i], s.template.tokens.text.at(i), origin);
     }
@@ -211,7 +226,7 @@ const State = struct {
                 .kw_crate => {
                     var origin = try s.mark(i);
                     origin.context = s.marks.dollar_crate;
-                    origin.dollar = true;
+                    origin.capture.dollar = true;
                     try s.append(.kw_crate, s.template.tokens.text.at(i), origin);
                 },
                 .l_brace => {
@@ -266,10 +281,20 @@ const State = struct {
         }
     }
 
-    fn note(s: *State, own: Tokens.Origin, variable: Tokens.Origin) Error!void {
-        const known = (s.marks.layers orelse return).variables orelse return;
-        const slot = try known.getOrPut(s.keep, .{ .span = own.span, .context = own.context });
-        if (!slot.found_existing) slot.value_ptr.* = variable;
+    /// The first variable stays on the token. Two eager arguments can share both span and context.
+    fn note(s: *State, own: *Tokens.Origin, marker: Tokens.Origin) Error!void {
+        if (own.capture.variable != .none) return;
+        const variables = (s.marks.layers orelse return).variables orelse return;
+        const list = variables.list;
+        if (s.last_variable == .none or list.getLast().context != marker.context) {
+            const index = std.math.cast(u26, list.items.len + 1) orelse return error.TranscriptionLimit;
+            var variable = marker;
+            variable.provenance = .invocation;
+            variable.span = variables.call;
+            try list.append(s.keep, variable);
+            s.last_variable = @fromBackingInt(index);
+        }
+        own.capture.variable = s.last_variable;
     }
 
     fn splice(s: *State, f: anytype, i: u32, forwarded: bool) Error!void {
@@ -296,13 +321,10 @@ const State = struct {
         // A statement keeps its group: no `;` has to follow it.
         const grouped = grouping == .syntax or (grouping == .forward and (forwarded or f.kind == .stmt));
         var marker = try s.mark(i);
-        marker.wrap = if (f.kind == .stmt) .statement else if (grouping == .forward) .forward else .syntax;
+        marker.capture.wrap = if (f.kind == .stmt) .statement else if (grouping == .forward) .forward else .syntax;
         if (grouped) try s.append(.open_none, .empty, marker);
         // Of a tree in delimiters, those and not what is inside.
-        if (start < end and (f.kind == .ident or f.kind == .lifetime or (f.kind == .tt and !s.bare))) {
-            try s.note(s.input.origin(start), marker);
-            if (end - start > 1) try s.note(s.input.origin(end - 1), marker);
-        }
+        const note_variable = f.kind == .ident or f.kind == .lifetime or (f.kind == .tt and !s.bare);
         var k = start;
         var opaque_until: u32 = 0;
         var enclosed: u32 = 0;
@@ -318,28 +340,33 @@ const State = struct {
             if (!forwarded and
                 k >= opaque_until and
                 (tags[k] == .open_none or tags[k] == .close_none) and
-                s.input.origin(k).wrap == .forward)
+                s.input.origin(k).capture.wrap == .forward)
             {
                 continue;
             }
             if (!forwarded and k >= opaque_until and f.kind != .tt and matching.literalGroup(s.input, k)) {
                 var origin = s.input.origin(k + 1);
-                if (k + 3 >= end) origin.spacing = .alone;
+                if (k + 3 >= end) origin.capture.spacing = .alone;
                 try s.append(tags[k + 1], s.input.tokens.text.at(k + 1), origin);
                 k += 2;
                 continue;
             }
             var origin = s.input.origin(k);
+            if (note_variable and (k == start or k + 1 == end)) try s.note(&origin, marker);
             if (k == start and (f.kind == .path or f.kind == .ident)) {
-                origin.wrap = if (@backingInt(marker.edition) < @backingInt(ids.Edition.rust2021)) .bare else .syntax;
+                origin.capture.wrap = if (@backingInt(marker.edition) < @backingInt(ids.Edition.rust2021))
+                    .bare
+                else
+                    .syntax;
             }
             // Inside of delimiters `<` can compare.
             if ((f.kind == .path or f.kind == .ty) and k >= enclosed) switch (tags[k]) {
                 .l_paren, .l_brace, .l_bracket => enclosed = s.input.mate(k),
-                .lt, .shl => origin.arguments = origin.arguments or (k > start and tt.ident(tags[k - 1])),
+                .lt, .shl => origin.capture.arguments = origin.capture.arguments or
+                    (k > start and tt.ident(tags[k - 1])),
                 else => {},
             };
-            if (f.kind != .tt and k + 1 == end) origin.spacing = if (f.kind == .ident) .captured else .alone;
+            if (f.kind != .tt and k + 1 == end) origin.capture.spacing = if (f.kind == .ident) .captured else .alone;
             try s.append(s.input.tokens.tags[k], s.input.tokens.text.at(k), origin);
         }
         if (f.tail) |prefix| {
@@ -527,8 +554,8 @@ test "rust.names transcribe nested repetition, counts, identifier construction a
     for ([_]ids.Edition{ .rust2024, .blaze, .blaze2027 }) |ed| {
         const template = try tt.lex(a, symbols, "f\"x\" f \"y\"", ed);
         const got = try run(a, a, template, 0, 4, input, captures, context);
-        try t.expectEqual(ed == .blaze2027, got.origin.at(0).spacing == .joined);
-        try t.expectEqual(Tokens.Spacing.alone, got.origin.at(2).spacing);
+        try t.expectEqual(ed == .blaze2027, got.origin.at(0).capture.spacing == .joined);
+        try t.expectEqual(Tokens.Spacing.alone, got.origin.at(2).capture.spacing);
     }
     const bad = try tt.lex(a, symbols, "$($x)*", .rust2021);
     try t.expectError(
@@ -581,8 +608,8 @@ test "rust.names a captured path or name keeps that a macro from before 2021 put
             @fromBackingInt(9),
         );
         const at = mem.indexOfScalar(Tag, got.tags, .ident).?;
-        try t.expectEqual(case[2], got.origin.at(at).wrap == .bare);
-        for (0..got.tags.len) |i| if (i != at) try t.expect(got.origin.at(i).wrap != .bare);
+        try t.expectEqual(case[2], got.origin.at(at).capture.wrap == .bare);
+        for (0..got.tags.len) |i| if (i != at) try t.expect(got.origin.at(i).capture.wrap != .bare);
     }
 }
 

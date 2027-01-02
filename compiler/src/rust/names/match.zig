@@ -12,6 +12,7 @@ const Symbol = ids.Symbol;
 const A = std.mem.Allocator;
 const ArrayList = std.ArrayList;
 const mem = std.mem;
+const editions = @import("../edition.zig");
 pub const Parser = *const fn (A, *const tokens.Tokens, entry.Entry, u32) A.Error!entry.Parsed;
 pub const Fragment = enum {
     ident,
@@ -374,7 +375,7 @@ pub const Matcher = struct {
                             pattern.tokens.tags[tok] == (rest orelse input.tokens.tags[at]) and
                             (rest != null or pattern.tokens.text.at(tok) == input.tokens.text.at(at)) and
                             (pattern.tokens.tags[tok] != .kw_crate or
-                                pattern.origin(tok).dollar == input.origin(at).dollar))
+                                pattern.origin(tok).capture.dollar == input.origin(at).capture.dollar))
                         {
                             try next.append(a, .{ .pc = pc + 1, .history = state.history });
                         }
@@ -382,7 +383,7 @@ pub const Matcher = struct {
                     .dollar_crate => if (at < last and
                         rest == null and
                         input.tokens.tags[at] == .kw_crate and
-                        input.origin(at).dollar)
+                        input.origin(at).capture.dollar)
                     {
                         try next.append(a, .{ .pc = pc + 1, .history = state.history });
                     },
@@ -617,7 +618,6 @@ pub const Input = struct {
     view: View,
     first: u32,
     last: u32,
-    caller: ?*const @import("crate.zig").Crate = null,
     remainder: ?Tag = null,
     projection: ?Projection = null,
 
@@ -625,29 +625,15 @@ pub const Input = struct {
         if (self.projection == null) self.projection = try .init(a, self.view, self.first, self.last);
         return &self.projection.?;
     }
-
-    // A forwarded expression's invisible parentheses come from the macro. The first
-    // token inside comes from its writer, possibly a .bl file still on a Rust edition.
-    fn callerExtensions(self: *const Input, input: *const tokens.Tokens, start: u32) bool {
-        var first = start;
-        while (first < input.tags.len and input.tags[first] == .open_none) first += 1;
-        if (first == input.tags.len) return false;
-        if (@import("../edition.zig").enabled(.macro_extensions, input.editionAt(first))) return true;
-        const caller = self.caller orelse return false;
-        var writer = caller;
-        var file = self.view.buffer;
-        if (input.origin != .file) {
-            // An argument keeps its span, a template refers to its defining crate's buffers.
-            const origin = input.origin.at(first);
-            if (@import("builtin/scope.zig").definition(caller, origin.context)) |def| writer = caller.home(def);
-            file = origin.span.buffer;
-        }
-        const i = @backingInt(file);
-        if (i >= writer.sources().len) return false;
-        const from = writer.sources()[i].from;
-        return from == .file and mem.endsWith(u8, from.file, ".bl");
-    }
 };
+
+fn writerExtensions(projected: *const tokens.Tokens, start: u32) bool {
+    const tags = projected.tags;
+    var first = start;
+    while (first < tags.len and tags[first] == .open_none) first += 1;
+    if (first == tags.len) return false;
+    return projected.blazeFileAt(first) or editions.enabled(.macro_extensions, projected.editionAt(first));
+}
 
 const Projection = struct {
     tokens_: tokens.Tokens,
@@ -657,7 +643,7 @@ const Projection = struct {
 
     fn wrapper(v: View, i: u32) bool {
         const tag = v.tokens.tags[i];
-        return (tag == .open_none or tag == .close_none) and v.origin(i).wrap != .syntax;
+        return (tag == .open_none or tag == .close_none) and v.origin(i).capture.wrap != .syntax;
     }
 
     fn init(a: A, v: View, first: u32, last: u32) !Projection {
@@ -760,10 +746,10 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
     const parseFragment = parse orelse return error.FragmentParserUnavailable;
     const projection = try whole.projected(a);
     const start = if (projection.forward.len == 0) at else projection.forward[at - projection.first];
-    // An expression or an item is written whole by the caller. After a type the macro may go on with a `|` of its own.
+    // An expression or an item is written whole by one writer. After a type the macro may go on with a `|` of its own.
     projection.tokens_.extensions = switch (kind) {
-        .expr, .expr_2021, .stmt, .block, .item => whole.callerExtensions(&projection.tokens_, start),
-        else => @import("../edition.zig").enabled(.macro_extensions, edition),
+        .expr, .expr_2021, .stmt, .block, .item => writerExtensions(&projection.tokens_, start),
+        else => editions.enabled(.macro_extensions, edition),
     };
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);

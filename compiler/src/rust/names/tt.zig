@@ -9,6 +9,7 @@ const A = std.mem.Allocator;
 
 pub const Symbols = @import("../symbols.zig").Symbols;
 const math = std.math;
+const source = @import("../syntax/source.zig");
 
 pub const View = struct {
     tokens: Tokens,
@@ -91,14 +92,24 @@ pub const View = struct {
         return spelling(self.tokens.tags[i]);
     }
 
+    /// The origin a token carries into the next expansion. For a local template, link to
+    /// this buffer before the token moves. It holds both the invocation and the definition.
     pub fn origin(self: View, i: u32) Tokens.Origin {
-        if (self.tokens.origin != .file) return self.tokens.origin.at(i);
+        if (self.tokens.origin != .file) {
+            var o = self.tokens.origin.at(i);
+            if (o.provenance == .definition) {
+                o.span = .{ .buffer = self.buffer, .token = i };
+                o.provenance = .expansion;
+            }
+            return o;
+        }
         return .{
             .context = .root,
             .span = .{ .buffer = self.buffer, .token = i },
             .edition = self.tokens.edition,
+            .blaze_file = self.tokens.origin.file.blaze_file,
             .joint = self.joint(i),
-            .spacing = if (self.adjacent(i)) .joined else .alone,
+            .capture = .{ .spacing = if (self.adjacent(i)) .joined else .alone },
         };
     }
 
@@ -118,24 +129,14 @@ pub const View = struct {
 };
 
 pub fn lex(a: A, symbols: *Symbols, src: []const u8, edition: ids.Edition) !View {
-    return lexInto(a, a, symbols, src, edition, .spelled);
+    const tokens = try source.lex(a, symbols, src, edition);
+    return index(a, symbols, tokens, @fromBackingInt(0));
 }
 
 /// For a source file: what stays lives in `keep`, the rest in `scratch`.
-pub fn lexInto(
-    keep: A,
-    scratch: A,
-    symbols: *Symbols,
-    src: []const u8,
-    edition: ids.Edition,
-    docs: @import("../syntax/source.zig").Docs,
-) !View {
-    return index(
-        keep,
-        symbols,
-        try @import("../syntax/source.zig").lexInto(keep, scratch, symbols, src, edition, docs),
-        @fromBackingInt(0),
-    );
+pub fn lexInto(keep: A, scratch: A, symbols: *Symbols, file: source.File) !View {
+    const tokens = try source.lexInto(keep, scratch, symbols, file);
+    return index(keep, symbols, tokens, @fromBackingInt(0));
 }
 
 pub fn ident(tag: Tag) bool {

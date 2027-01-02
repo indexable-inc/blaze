@@ -20,16 +20,16 @@ pub const Faces = struct {
     lock: std.Io.Mutex = .init,
     memory: std.heap.ArenaAllocator = .init(general),
     library: ?Library = null,
-    known: std.AutoHashMapUnmanaged(session.Key, S) = .empty,
+    known: std.AutoHashMapUnmanaged(session.Key, macros.Face) = .empty,
 
     pub fn deinit(f: *Faces) void {
         if (f.library) |*l| l.front.lane.deinit();
         f.memory.deinit();
     }
 
-    /// By unit. The texts live as long as `f`.
-    pub fn of(f: *Faces, a: A, ready: *const project.Ready, o: project.Options) ![]const ?S {
-        const out = try a.alloc(?S, ready.plan.units.len);
+    /// By unit. The declarations and their writer languages live as long as `f`.
+    pub fn of(f: *Faces, a: A, ready: *const project.Ready, o: project.Options) ![]const ?macros.Face {
+        const out = try a.alloc(?macros.Face, ready.plan.units.len);
         @memset(out, null);
         f.lock.lockUncancelable(f.io);
         defer f.lock.unlock(f.io);
@@ -72,9 +72,9 @@ pub const Faces = struct {
             for (asked, 0..) |i, n| {
                 const c = plan.built[i].?;
                 if (try_alone and !macros.complete(c)) continue;
-                const text = try macros.face(keep, c);
-                try f.known.put(keep, ready.keys[i], text);
-                out[i] = text;
+                const face = try macros.face(keep, c);
+                try f.known.put(keep, ready.keys[i], face);
+                out[i] = face;
                 std.mem.swap(usize, &asked[n], &missing.items[made]);
                 made += 1;
             }
@@ -94,13 +94,17 @@ test "rust.check a package for another system has the macros of this one and not
         .{
             "app",
             "[dependencies]\nmade={path='../made'}\nboth={path='../both'}\n",
-            "use made::{Give, at}; use both::THERE; struct Give;",
+            "use made::{Give, at, inspect}; use both::THERE; struct Give;",
         },
         // The library of its dependency writes one of its macros.
         .{
             "made",
             "[lib]\nproc-macro=true\n[dependencies]\nboth={path='../both'}\n",
-            "use both::HERE; both::made!(at); #[proc_macro_derive(Give, attributes(give))] pub fn give(i: u8) -> u8 { i }",
+            \\use both::HERE; both::made!(at);
+            \\#[proc_macro_derive(Give, attributes(give))] pub fn give(i: u8) -> u8 { i }
+            \\#[rustc_builtin_macro(include)] macro_rules! include { () => {} }
+            \\include!("macros.bl");
+            ,
         },
         .{
             "both",
@@ -121,6 +125,10 @@ test "rust.check a package for another system has the macros of this one and not
             .data = crate[2],
         });
     }
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = try fs.path.join(a, &.{ "made", "src", "macros.bl" }),
+        .data = "#[proc_macro_attribute] pub fn inspect(_: u8, i: u8) -> u8 { i }",
+    });
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var cache: @import("../rust/package/mod.zig").Cache = .{
         .until = null,
@@ -157,13 +165,17 @@ test "rust.check a package for another system has the macros of this one and not
             const c = built.?;
             seen += 1;
             try t.expectEqual(word, c.options.word);
-            if (u.target.kind == .proc_macro) try t.expectEqual(2, (try macros.registered(a, c)).len);
+            if (u.target.kind == .proc_macro) {
+                const list = try macros.registered(a, c);
+                try t.expectEqual(3, list.len);
+                const inspect = c.lookup(c.table.root, .macros, try c.intern("inspect")).?.def;
+                for (list) |m| try t.expectEqual(m.def == inspect, m.blaze_file);
+            }
             for (c.faults()) |f| std.debug.print("{s}: {t}: {s}\n", .{ u.crate_name, f.code, f.text });
             // A derive and a type can have one name.
             try t.expectEqual(0, c.faults().len);
         }
         try t.expectEqual(3, seen);
-        // The second package finds the text that the first one had made.
         try t.expectEqual(1, faces.known.count());
         // Whoever forgets the rule hears of it by name.
         var plan = (try project.Ready.of(a, &cache, null, o)).plan;

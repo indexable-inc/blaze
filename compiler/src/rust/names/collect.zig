@@ -1,6 +1,8 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
+const Tokens = @import("../syntax/tokens.zig").Tokens;
+const Entry = @import("../syntax/entry.zig").Entry;
 const defs = @import("defs.zig");
 const attrs = @import("attrs.zig");
 const tt = @import("tt.zig");
@@ -274,25 +276,6 @@ fn bang(c: *const Crate, p: Place) struct { path: tree.Index, args: tree.Range }
     };
 }
 
-/// The file that a buffer's items are in, which `include!` can have read, and how many calls deep the buffer is.
-fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u32 } {
-    var depth: u32 = 0;
-    var source = buf;
-    var included: ?[]const u8 = null;
-    while (true) switch (c.sources()[@backingInt(source)].from) {
-        .file => |file| return .{ .file = included orelse file, .depth = depth },
-        .call => |call| {
-            depth += 1;
-            if (included == null) {
-                if (c.texts.get(source)) |x| {
-                    included = x.file;
-                }
-            }
-            source = call.buffer;
-        },
-    };
-}
-
 /// The scope of a block that declares items, itself or through the macros it
 /// calls as statements. Those are expanded here, so that every item of the
 /// block sees what they declare. `around` knows the macros of the blocks around
@@ -301,7 +284,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     const buf = at.buffer;
     // A macro can emit another function containing the same invocation.
     // The late queue resets its walk depth at each function.
-    const from = written(c, buf);
+    const from = try c.enclosingFile(buf);
     if (from.depth > recursion.ofCrate(c)) {
         try c.fault(at, .recursion_limit, "block item expansion");
         return owner;
@@ -565,6 +548,7 @@ const Walk = struct {
                         input.first,
                         input.last,
                         x.call.at,
+                        .attribute,
                     ) catch |err| return rejected(c, x.call.macro, x.call.at, err);
                     var out_ctx = ctx;
                     out_ctx.order = item_order;
@@ -1004,29 +988,37 @@ const Walk = struct {
         return if (marked == w.c.symbol(p, last)) null else marked;
     }
 
-    pub fn derived(w: *Walk, scope: Def, at: Place, tokens: @import("../syntax/tokens.zig").Tokens) !void {
+    pub fn derived(w: *Walk, scope: Def, at: Place, tokens: Tokens) !void {
         try w.output(.{ .parent = scope, .scope = scope, .dir = Dir.root(w.c.options.file) }, at, tokens);
     }
 
-    fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
+    fn statementCall(w: *Walk, ctx: Context, p: Place) bool {
+        const tag = w.c.ast(p.buffer).tag(p.node);
+        return w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call);
+    }
+
+    fn refuseAtLimit(w: *Walk, ctx: Context, p: Place) !bool {
+        if (ctx.macro_depth < recursion.ofCrate(w.c)) return false;
+        if (w.statementCall(ctx, p)) return true;
+        try w.c.fault(p, .recursion_limit, "item macro call");
+        return true;
+    }
+
+    fn output(w: *Walk, ctx: Context, p: Place, tokens: Tokens) anyerror!void {
+        if (try w.refuseAtLimit(ctx, p)) return;
+        return w.parseOutput(ctx, p, tokens);
+    }
+
+    fn parseOutput(w: *Walk, ctx: Context, p: Place, tokens: Tokens) anyerror!void {
         const c = w.c;
-        const tag = c.ast(p.buffer).tag(p.node);
-        const statement_call = w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call);
-        if (ctx.macro_depth >= recursion.ofCrate(c)) {
-            // The body walk counts the same calls and reports the limit.
-            return if (statement_call) {} else c.fault(p, .recursion_limit, "item macro call");
-        }
-        const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
-            return c.fault(p, .syntax, @errorName(err));
-        if (statement_call)
-            return w.expanded(ctx, try c.parse(v, "", .{ .call = p }, .stmts));
-        const kind = c.column(ctx.parent, .kind);
-        const out = try c.parse(v, "", .{ .call = p }, switch (kind) {
+        const kind: Entry = if (w.statementCall(ctx, p)) .stmts else switch (c.column(ctx.parent, .kind)) {
             .trait => .trait_items,
             .impl => .impl_items,
             .foreign_mod => .foreign_items,
             else => .items,
-        });
+        };
+        const out = try parseExpansion(c, p, tokens, kind) orelse return;
+        if (kind == .stmts) return w.expanded(ctx, out);
         const t = c.ast(out.buffer);
         if (t.tag(out.node) != .root) return c.fault(p, .gap, "item expansion root");
         try w.list(made(c, ctx, out.buffer), out.buffer, t.as(.root, out.node).items);
@@ -1064,6 +1056,7 @@ const Walk = struct {
             });
             return true;
         }
+        if (try w.refuseAtLimit(call.ctx, p)) return true;
         const tokens = blk: {
             const previous = c.eager_discovery;
             c.eager_discovery = call.eager_discovery;
@@ -1077,12 +1070,12 @@ const Walk = struct {
         if (call.eager_discovery and w.boundary == Def.none) c.invalidateFound();
         var out_ctx = call.ctx;
         out_ctx.order = call.order;
-        try w.output(out_ctx, p, tokens);
+        try w.parseOutput(out_ctx, p, tokens);
         return true;
     }
 
     /// Whether `macro` is a procedural derive that this build can run.
-    pub fn derive(w: *Walk, d: Def, at: Place, macro: Def, site: @import("../syntax/tokens.zig").Tokens.Origin) !bool {
+    pub fn derive(w: *Walk, d: Def, at: Place, macro: Def, site: Tokens.Origin) !bool {
         try proc.claim(w.c, d, proc.helpersOf(w.c, macro) orelse return false);
         try w.queueDerive(d, at, macro, site);
         return true;
@@ -1094,7 +1087,7 @@ const Walk = struct {
         d: Def,
         at: Place,
         macro: Def,
-        site: @import("../syntax/tokens.zig").Tokens.Origin,
+        site: Tokens.Origin,
     ) !void {
         const c = w.c;
         const input = proc.deriveInput(c, d, at) catch |err| {
@@ -1106,7 +1099,7 @@ const Walk = struct {
             );
         };
         const scope = c.scope(d);
-        const from = written(c, at.buffer);
+        const from = try c.enclosingFile(at.buffer);
         const parent = if (w.derive_order != 0) w.derive_order else w.item_orders.get(d) orelse 0;
         try w.calls.append(c.work, .{
             .snapshot = c.sites.items[d.index],
@@ -1154,7 +1147,7 @@ const Walk = struct {
     }
 };
 
-fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import("../syntax/tokens.zig").Tokens {
+fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?Tokens {
     if (c.unkeyed.expander) |x| if (proc.of(c, d, .function)) return proc.single(c, x, d, p, args);
     return invoke(c, d, p, args, scope) catch |err| {
         try rejected(c, d, p, err);
@@ -1176,7 +1169,6 @@ fn rejected(c: *Crate, d: Def, p: Place, err: anyerror) !void {
 }
 
 const invoke = lexical.invoke;
-pub const declarative = lexical.declarative;
 const lexical = @import("builtin/scope.zig");
 pub const definition = lexical.definition;
 const isOpaque = lexical.isOpaque;
@@ -1214,7 +1206,7 @@ pub fn expandBody(
     p: Place,
     n: tree.Index,
     args: tree.Range,
-    kind: @import("../syntax/entry.zig").Entry,
+    kind: Entry,
 ) !void {
     const t = c.ast(p.buffer);
     const path = Place{ .buffer = p.buffer, .node = n };
@@ -1245,7 +1237,14 @@ pub fn expandBody(
         if (try c.macroPathRefused(p, n, d, false)) return;
         break :blk try checked(c, d, p, args, owner) orelse return;
     };
-    const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err|
-        return c.fault(p, .syntax, @errorName(err));
-    _ = try c.parse(v, "", .{ .call = p }, kind);
+    _ = try parseExpansion(c, p, tokens, kind);
+}
+
+fn parseExpansion(c: *Crate, p: Place, tokens: Tokens, kind: Entry) !?Place {
+    const v = tt.index(c.work, c.symbols, tokens, @fromBackingInt(0)) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        try c.fault(p, .syntax, @errorName(err));
+        return null;
+    };
+    return try c.parse(v, "", .{ .call = p }, kind);
 }

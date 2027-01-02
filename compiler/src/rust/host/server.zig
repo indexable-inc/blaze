@@ -58,7 +58,7 @@ pub const Location = struct {
     context: u32,
     /// Tells the call apart from every other call of its crate, for the spans that every call gets. Else 0.
     call: u64 = 0,
-    /// The span of the macro variable that this token came through, or 0. See `transcribe.Variables`.
+    /// The invocation span of this token's first recorded capture, or 0.
     variable: u32 = 0,
 };
 

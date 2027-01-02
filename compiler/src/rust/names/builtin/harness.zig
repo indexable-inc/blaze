@@ -137,7 +137,7 @@ pub fn main(c: *Crate, walk: anytype) !void {
         @backingInt(c.ast(root.buffer).token(root.node)),
         out.items,
     );
-    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    const target = try c.nextBuffer();
     for (tokens.text.all, 0..) |word, i| {
         if (tokens.tags[i] == .ident) {
             if (known.get(word)) |d| {
@@ -595,7 +595,7 @@ test "rust.builtin harness tracks test spans in Crate.lines for splicing" {
         const origin_buf = (try c.whence(
             test_buf,
             @backingInt(c.ast(test_buf).as(.item_fn, c.column(c.tests[0], .place).node).name),
-        )).buffer;
+        )).at.buffer;
         try t.expectEqual(case.want_fixed, c.texts.getPtr(origin_buf).?.fixed);
         try t.expectEqual(!case.want_fixed, c.lines.contains(origin_buf));
     }

@@ -16,6 +16,7 @@ const Def = ids.Def;
 const Place = defs.Place;
 const Symbol = ids.Symbol;
 const A = std.mem.Allocator;
+const mem = std.mem;
 
 pub const Use = extern struct { owner: u32, hidden: u32, target: Def };
 
@@ -86,7 +87,7 @@ pub const Uses = struct {
                 if (!c.inactive.contains(p) or replaced.contains(p)) continue;
                 try list.append(u.a, try extent.any(u.a, t, c.view(b), p.node));
             }
-            std.mem.sort(extent.Extent, list.items, {}, struct {
+            mem.sort(extent.Extent, list.items, {}, struct {
                 fn before(_: void, x: extent.Extent, y: extent.Extent) bool {
                     return if (x.first != y.first) x.first < y.first else x.end > y.end;
                 }
@@ -348,14 +349,15 @@ pub const Uses = struct {
         const c = u.o.c;
         var at: ids.Span = .{ .buffer = b, .token = token };
         while (!u.o.isSource(at.buffer)) {
-            const o = c.view(at.buffer).origin(at.token);
-            // The buffers of another crate have numbers of their own.
-            if (o.context != .root and
-                !(macros and c.contexts.items[@backingInt(o.context) - 1].macro.owner() == c.options.id))
-            {
-                return null;
+            const origins = c.sources()[@backingInt(at.buffer)].tokens.origin;
+            if (origins == .file) return null;
+            const o = origins.at(at.token);
+            switch (o.provenance) {
+                .source => {},
+                .definition, .expansion => if (!macros) return null,
+                .invocation => return null,
             }
-            if (@backingInt(o.span.buffer) >= @backingInt(at.buffer)) return null;
+            if (!o.span.olderThan(at.buffer)) return null;
             at = o.span;
         }
         // A macro can give its own word the place of another one.
@@ -388,4 +390,74 @@ fn named(c: anytype, d: Def) ?Def {
     if (c.column(d, .kind) != .constructor) return null;
     const parent = c.column(d, .parent);
     return if (id.kindOf(c, parent) != null) parent else null;
+}
+
+test "rust.world a literal pasted into an old assertion keeps its local definition" {
+    const t = std.testing;
+    const fixture = @import("../names/places_fixture.zig");
+    for (fixture.old_assertions) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const c = try fixture.clientOf(a, case.provider, case.caller, .{ .edition = .rust2018 });
+        try t.expectEqual(0, c.faults().len);
+        var o = try Outline.of(a, c, "", fixture.read);
+        const uses = try Uses.of(a, &o);
+        const buffer = fixture.newest(c);
+        const literal = mem.findScalar(tokens.Tag, c.view(buffer).tokens.tags, .int_lit) orelse
+            return error.MissingLiteral;
+        const written = uses.identifier(buffer, @intCast(literal));
+        if (mem.find(u8, case.caller, "1;")) |offset| {
+            const at = written orelse return error.MissingDefinition;
+            try t.expectEqual(o.files[0].buffer, at.buffer);
+            try t.expectEqual(offset, o.start(at.buffer, at.token));
+        } else try t.expectEqual(null, written);
+    }
+}
+
+test "rust.world a word is in the body of the local macro that wrote it" {
+    const t = std.testing;
+    const fixture = @import("../names/places_fixture.zig");
+    const Str = []const u8;
+    // Both crates begin with it, so each of its tokens has the same number in both.
+    const both = "#[macro_export] macro_rules! make { () => { macro_rules! made { () => { struct S(Word); } } } }" ++
+        "#[macro_export] macro_rules! plain { () => { struct S(crate::Word); } }" ++
+        "#[macro_export] macro_rules! relay { () => { crate::clear!(); } }" ++
+        "#[macro_export] macro_rules! give { () => { crate::take!(Word); } }" ++
+        "#[rustc_macro_transparency = \"transparent\"] pub macro take($x:ident) { struct S($x); }" ++
+        "#[rustc_macro_transparency = \"transparent\"] pub macro clear() { struct S(Word); } struct Word;";
+    const clear_word = mem.findLast(u8, both, "Word);").?;
+    for ([_]struct { call: Str, word: Str = "Word", written: ?usize = null, captured: bool = false }{
+        .{ .call = "make!(); made!();", .written = mem.find(u8, both, "Word);").? },
+        .{ .call = "clear!();", .written = clear_word },
+        .{ .call = "provider::relay!();", .written = clear_word },
+        .{ .call = "give!();", .written = mem.find(u8, both, "take!(Word)").? + "take!(".len },
+        .{ .call = "provider::give!();" },
+        .{ .call = "take!(Word);", .written = both.len + "take!(".len, .captured = true },
+        .{ .call = "provider::make!(); made!();" },
+        .{ .call = "provider::plain!();", .word = "crate" },
+        .{ .call = "provider::clear!();" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.call});
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const c = try fixture.client(a, both, try mem.concat(a, u8, &.{ both, case.call }));
+        try t.expectEqual(0, c.faults().len);
+        var o: Outline = try .of(a, c, "", fixture.read);
+        const u: Uses = try .of(a, &o);
+        const last = fixture.newest(c);
+        const v = c.view(last);
+        const n: u32 = for (0..v.tokens.tags.len) |i| {
+            if (mem.eql(u8, v.word(@intCast(i)), case.word)) break @intCast(i);
+        } else return error.NoSuchWord;
+        const written = u.written(last, n);
+        try t.expectEqual(written, u.identifier(last, n));
+        if (case.written) |offset| {
+            const at = written orelse return error.MissingDefinition;
+            try t.expectEqual(o.files[0].buffer, at.buffer);
+            try t.expectEqual(offset, o.start(at.buffer, at.token));
+        } else try t.expectEqual(null, written);
+        try t.expectEqual(if (case.captured) written else null, u.source(last, n));
+    }
 }

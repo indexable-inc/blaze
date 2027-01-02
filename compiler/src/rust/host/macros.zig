@@ -6,6 +6,7 @@ const names = @import("../names/crate.zig");
 const stability = @import("../names/stability.zig");
 const defs = @import("../names/defs.zig");
 const ids = @import("../ids.zig");
+const paths = @import("../paths.zig");
 const Unit = @import("../package/units.zig").Unit;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -26,7 +27,7 @@ pub const version = "macro-program-v2";
 /// answer. The library itself is in no such key: with each edit of it, every script that calls a macro would be lost.
 pub const answers = "macro-answers-v1";
 
-pub const Registered = struct { def: ids.Def, kind: Kind };
+pub const Registered = struct { def: ids.Def, kind: Kind, blaze_file: bool };
 
 /// In the order that numbers them in the program. Other crates' macros write some of them (synstructure's
 /// `decl_derive!`, an attribute over the function), so `c` is complete only if it has no fault.
@@ -42,8 +43,13 @@ pub fn registered(a: A, c: *const names.Crate) ![]const Registered {
         }) |pair| {
             if (stability.attribute(c, d, pair[0]) != null) break pair[1];
         } else continue;
-        try out.append(a, .{ .def = d, .kind = found });
+        const blaze_file = if (c.options.face_writers) |writers| blk: {
+            if (out.items.len >= writers.len) return error.MismatchedMacroFace;
+            break :blk writers[out.items.len];
+        } else paths.isBlazeFile((try c.enclosingFile(row.place.buffer)).file);
+        try out.append(a, .{ .def = d, .kind = found, .blaze_file = blaze_file });
     }
+    if (c.options.face_writers) |writers| if (out.items.len != writers.len) return error.MismatchedMacroFace;
     return out.items;
 }
 
@@ -82,18 +88,36 @@ fn inRoot(c: *const names.Crate, place: defs.Place) bool {
 }
 
 pub fn listed(a: A, c: *const names.Crate) ![]const Macro {
-    const list = try registered(a, c);
+    return entries(a, c, try registered(a, c));
+}
+
+pub fn entries(a: A, c: *const names.Crate, list: []const Registered) ![]const Macro {
     const out = try a.alloc(Macro, list.len);
     for (out, list) |*m, found| m.* = .{ .name = c.text(c.column(found.def, .name)), .kind = found.kind };
     return out;
 }
 
-/// The source of what a session for another system has in place of `c`: its macros and nothing else. They run as a
-/// program of this system, so what they are made of means nothing there. The order is that of `registered`.
-pub fn face(a: A, c: *const names.Crate) !S {
+/// The declarations stand together in the target's root file, even when different files wrote them.
+pub const Face = struct {
+    source: S,
+    blaze_files: []const bool,
+
+    pub fn options(f: Face, base: names.Options) names.Options {
+        var o = base;
+        o.source = f.source;
+        o.face_writers = f.blaze_files;
+        return o;
+    }
+};
+
+/// Only the macros cross to another system, in the order that numbers them in the host program.
+pub fn face(a: A, c: *const names.Crate) !Face {
     var out = Io.Writer.Allocating.init(a);
     const w = &out.writer;
-    for (try registered(a, c)) |m| {
+    const list = try registered(a, c);
+    const writers = try a.alloc(bool, list.len);
+    for (list, writers) |m, *writer| {
+        writer.* = m.blaze_file;
         switch (c.metadata.items[m.def.index].procedural orelse return error.MacroWithoutAttribute) {
             .function => try w.writeAll("#[proc_macro]"),
             .attribute => try w.writeAll("#[proc_macro_attribute]"),
@@ -107,7 +131,7 @@ pub fn face(a: A, c: *const names.Crate) !S {
         }
         try w.print(" pub fn r#{s}() {{}}\n", .{c.text(c.column(m.def, .name))});
     }
-    return out.written();
+    return .{ .source = out.written(), .blaze_files = writers };
 }
 
 /// The root file of the program, for a crate linked as `macros`.
@@ -251,18 +275,17 @@ test "rust.host the face of a macro crate has the same macros in the same order"
         .read = fixture.read,
         .edition = .rust2021,
     });
-    const text = try face(a, &c);
-    const f = try names.build(a, .{
+    const declarations = try face(a, &c);
+    const f = try names.build(a, declarations.options(.{
         .symbols = symbols,
         .id = @fromBackingInt(1),
         .name = "m",
         .file = "m",
-        .source = text,
         .read = fixture.read,
         .edition = .rust2021,
-    });
+    }));
     try t.expectEqual(0, f.faults().len);
     try t.expectEqual(4, (try listed(a, &c)).len);
     try t.expectEqualDeep(try listed(a, &c), try listed(a, &f));
-    try t.expectEqualStrings(text, try face(a, &f));
+    try t.expectEqualDeep(declarations, try face(a, &f));
 }

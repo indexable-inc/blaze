@@ -124,7 +124,11 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
         }
         return out;
     }
-    const tokens = try source.lex(a, &lane.symbols, src, input.edition);
+    const tokens = try source.lexInto(a, a, &lane.symbols, .{
+        .path = input.path,
+        .bytes = src,
+        .edition = input.edition,
+    });
     const lexed_at = now();
     out.lex_ns = lexed_at - start;
     if (mem.indexOfScalar(@import("../rust/syntax/tokens.zig").Tag, tokens.tags, .invalid)) |invalid| {
@@ -927,7 +931,7 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *ArrayList([]const
             if (ed != null or dir.len <= base.len) {
                 const o: Owner = .{
                     .id = @intCast(crates.items.len),
-                    .edition = ed orelse if (mem.endsWith(u8, path, ".bl")) null else .rust2015,
+                    .edition = ed orelse if (paths.isBlazeFile(path)) null else .rust2015,
                 };
                 try crates.append(a, dir);
                 try owners.put(a, dir, o);
@@ -938,7 +942,7 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *ArrayList([]const
         try files.append(a, .{
             .crate = owner.id,
             .path = path,
-            .edition = owner.edition orelse if (mem.endsWith(u8, path, ".rs")) .rust2024 else .blaze2027,
+            .edition = owner.edition orelse if (paths.isBlazeFile(path)) .blaze2027 else .rust2024,
         });
     }
     mem.sort(File, files.items[start..], {}, struct {

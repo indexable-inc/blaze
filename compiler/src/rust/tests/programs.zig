@@ -7,6 +7,7 @@ const debug = std.debug;
 const heap = std.heap;
 const mem = std.mem;
 const testing = std.testing;
+const calling = @import("../../codegen/tests/calling.zig");
 
 /// A table of programs, all of which run, so that one run names every row that fails:
 /// `rows.check(expectSource(..))` for each, then `try rows.end()`.
@@ -58,7 +59,7 @@ pub fn expectProgramIn(edition: ids.Edition, prefix: []const u8, source: []const
     var product: mono.Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
     errdefer debug.print("source {s} fault {?s}\n", .{ source, product.fault });
     try compile.singleEdition(a, try mem.concat(a, u8, &.{ prefix, source, entry }), null, &product, edition);
-    var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
+    var code = try calling.publish(a, &product.module);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, 0);
     try testing.expectEqual(expected, run());
@@ -74,7 +75,7 @@ pub fn expectAcross(dep: []const u8, src: []const u8, editions: [2]ids.Edition, 
     errdefer debug.print("{t} {t}: {s} fault {?s}\n", .{ editions[0], editions[1], src, product.fault });
     const macros = try compile.add(&s, dep, &product, editions[0], &.{});
     try compile.onTop(a, &s, src, null, &product, editions[1], &.{.{ .name = "dep", .crate = macros }});
-    var code = try @import("../../codegen/tests/calling.zig").publish(a, &product.module);
+    var code = try calling.publish(a, &product.module);
     defer code.deinit();
     try testing.expectEqual(expected, (try code.getFn(*const fn () callconv(.c) i32, 0))());
 }
@@ -116,6 +117,63 @@ test "rust.names a captured path needs no `::` before its arguments, also after 
         "struct V<T,U>{t:T,u:U} impl V<u8,u16>{fn new(n:i32)->i32{n}} macro_rules! comma{(,)=>{u16}} macro_rules! call{($p:path)=>{$p(37)}} macro_rules! hand{($($t:tt)*)=>{$($t)*(0)}} macro_rules! on{($p:path)=>{hand!($p)}} fn f()->i32{on!(V<u8,u16>::new); call!(V<u8,comma![,]>::new)}",
         37,
     );
+}
+
+const tracked_caller =
+    \\#![no_main]
+    \\#[lang="sized"] trait Sized {}
+    \\#[lang="panic_location"] struct Location<'a> { filename: &'a str, line: u32, col: u32 }
+    \\#[rustc_intrinsic] fn caller_location() -> &'static Location<'static>;
+    \\#[track_caller] fn tracked() -> i32 { caller_location().line as i32 }
+    \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+    \\
+;
+
+test "rust.names a tracked call made by a transparent foreign macro reports the invocation" {
+    const dep =
+        \\#[rustc_macro_transparency = "transparent"]
+        \\pub macro call($f:ident) { $f() }
+        \\#[rustc_macro_transparency = "transparent"]
+        \\pub macro pass($($t:tt)*) { $($t)* }
+    ;
+    const editions = [2]ids.Edition{ .rust2024, .rust2024 };
+    try expectAcross(dep, tracked_caller ++ "dep::pass!(\n    tracked()\n) }", editions, 8);
+    try expectAcross(dep, tracked_caller ++ "dep::call!(\n    tracked\n) }", editions, 7);
+}
+
+const SpanProbe = @import("../host/expander.zig").SpanProbe;
+
+test "rust.host procedural spans on generated parentheses report the invocation to tracked calls" {
+    for (SpanProbe.sites) |span| {
+        try expectTracked(
+            .{ .answer = .{ .parens = span } },
+            tracked_caller ++ "provider::invoke!(\n    tracked\n) }",
+            7,
+        );
+    }
+    try expectTracked(.{ .answer = .forward }, tracked_caller ++ "provider::invoke!(\n    tracked()\n) }", 8);
+}
+
+fn expectTracked(reply: SpanProbe, source: []const u8, line: i32) !void {
+    var arena = heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var probe = reply;
+    const c = try probe.build(a, source);
+    var product: mono.Product = .{};
+    try compile.compile(a, &.{ c.options.deps[0].crate, c }, c, null, &product);
+    var code = try calling.publish(a, &product.module);
+    defer code.deinit();
+    try testing.expectEqual(line, (try code.getFn(*const fn () callconv(.c) i32, 0))());
+    const buffer = @import("../names/places_fixture.zig").newest(c);
+    const tags = c.view(buffer).tokens.tags;
+    const open = mem.findScalar(@TypeOf(tags[0]), tags, .l_paren) orelse return error.MissingParenthesis;
+    const spot = try c.find(.{ .buffer = buffer, .node = .none }, @intCast(open)) orelse return error.MissingLocation;
+    try testing.expectEqual(@as(u32, @intCast(line)), spot.line());
+    try testing.expectEqual(reply.answer == .parens, spot.expanded);
+    const origin = c.view(buffer).origin(@intCast(open));
+    const direct = try c.findOrigin(origin) orelse return error.MissingOrigin;
+    try testing.expectEqual(spot, direct);
 }
 
 test "rust.names an argument of a macro is read in the edition of the crate that wrote it" {
@@ -557,7 +615,7 @@ test "a loop over an iterator, a key function and wrappers of one block calls no
         }
     }
     try testing.expectEqual(1, found);
-    var code = try @import("../../codegen/tests/calling.zig").publish(a, m);
+    var code = try calling.publish(a, m);
     defer code.deinit();
     try testing.expectEqual(5, (try code.getFn(*const fn () callconv(.c) i32, product.entry))());
 }

@@ -37,6 +37,7 @@ pub const Settings = struct {
     limit: Given("limit"),
     program: bool,
     proc_macro_target: bool,
+    face_writers: Given("face_writers"),
     printed: Given("printed"),
     deps: Given("deps"),
     prelude: Given("prelude"),
@@ -182,6 +183,7 @@ test "rust.names the key of the settings has their content and no address" {
                     break :all out;
                 },
                 ?Str => try a.dupe(u8, x.?),
+                ?[]const bool => try a.dupe(bool, x.?),
                 else => x,
             };
         }
@@ -192,6 +194,7 @@ test "rust.names the key of the settings has their content and no address" {
                 u8 => x + 1,
                 Str, ?Str => "another",
                 []const Str => &.{ "one", "another" },
+                ?[]const bool => &.{ true, true },
                 ids.Edition => .rust2018,
                 ?[3]u16 => .{ 1, 81, 1 },
                 @import("../package/model.zig").Overflowing => .capped,
@@ -211,6 +214,7 @@ test "rust.names the key of the settings has their content and no address" {
                 u8 => 8,
                 Str, ?Str => "text",
                 []const Str => &.{ "one", "two" },
+                ?[]const bool => &.{ true, false },
                 ids.Edition => .rust2024,
                 ?[3]u16 => .{ 1, 81, 0 },
                 @import("../package/model.zig").Overflowing => .wrong,

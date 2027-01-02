@@ -93,7 +93,7 @@ pub const Locations = struct {
             else => .{ first, first },
         };
         // An expression that a macro makes of its arguments is the macro's.
-        return if (v.origin(own).context == .root) start else own;
+        return if (v.origin(own).provenance == .source) start else own;
     }
 
     fn before(v: anytype, from: u32, tag: @TypeOf(v.tokens.tags[0])) error{MissingBracket}!u32 {
